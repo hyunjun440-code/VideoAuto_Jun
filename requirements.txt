@@ -1,0 +1,7 @@
+pillow
+numpy
+opencv-python-headless<5
+imageio-ffmpeg
+pillow-heif
+onnxruntime
+customtkinter

@@ -1,0 +1,2116 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+교회 행사 영상 자동 정리·구성 프로그램 (시범판)
+
+  1) organize : 받은 자료를 날짜(1일차, 2일차…) 또는 받은 폴더 이름(행사/주제)별로 복사·정리
+  2) sort     : 각 폴더에서 중복·흐림·저화질 자료를 _제외로 빼고,
+                가로_근접 / 가로_전체 / 세로 / 영상_가로 / 영상_세로 로 분류
+  -- (사람이 폴더를 열어 확인: 잘못 분류된 건 옮기고, 행사와 무관한 건 _제외로) --
+  3) build    : 기본 프레임 규칙대로 샷 구성 → 프리미어용 XML, 순서표 CSV,
+                스토리보드 이미지, (선택) 미리보기 MP4 생성
+
+  python church_auto_edit.py organize 받은자료 수련회2026
+  python church_auto_edit.py sort  수련회2026            (모든 하위 폴더)
+  python church_auto_edit.py build 수련회2026 --preview  (모든 하위 폴더)
+  python church_auto_edit.py all   받은자료 수련회2026 --preview   (사람 확인 없이 한 번에)
+
+필요: Python 3.9+, pip install -r requirements.txt  (opencv는 4.x — 5.x엔 얼굴인식이 빠짐)
+"""
+import argparse, csv, datetime as dt, json, math, shutil, subprocess, sys
+from pathlib import Path
+from urllib.parse import quote
+from xml.sax.saxutils import escape
+
+import numpy as np
+from PIL import Image, ImageOps, ImageDraw, ImageFont
+
+try:
+    import pillow_heif
+    pillow_heif.register_heif_opener()
+except ImportError:
+    pass
+try:
+    import cv2
+except ImportError:
+    cv2 = None
+
+# ============================ 설정 (여기만 바꾸면 됨) ============================
+W, H = 1920, 1080          # 시퀀스 해상도
+TIMEBASE, NTSC = 30, True  # 29.97fps. 30fps 정수면 NTSC=False
+FADE = 13                  # 페이드 인/아웃 길이 & 사진 간 등장 간격 (프레임)
+STILL = 90                 # 스틸 이미지 지속시간 (3초)
+SECTION_SHOTS = 3          # 연속샷 하나에 들어가는 샷 수 (3 → 가로 12장 / 세로 9장)
+SINGLE_EVERY = 3           # 연속샷 N개마다 한장샷 1개 (가로·세로가 같은 종류로 붙는 곳엔 별도로 들어감)
+OPEN_WITH_SINGLE = True    # 첫 샷을 한장샷(전체/풍경)으로 시작
+GAP = 0                    # 분할 칸 사이 여백(px)
+# 사분면 번호(수학식: 1=우상, 2=좌상, 3=좌하, 4=우하) → (열, 행)
+QUAD_POS = {1: (1, 0), 2: (0, 0), 3: (0, 1), 4: (1, 1)}
+GRID4_ORDER = [2, 1, 3, 4]  # 가로4장 등장 순서 (좌상→우상→좌하→우하)
+VIDEO_QUADRANT = 1          # 가로 연속샷에서 영상이 1개일 때 차지할 사분면
+VIDEO_PAIR = True           # 가로 연속샷에 영상 2개를 대칭으로 배치하는 것 허용
+VIDEO_PAIRS = [(2, 4), (1, 3)]  # 영상 2개일 때 자리 (섹션마다 번갈아 사용)
+VIDEO_EXIT = "last"        # 연속샷 영상 퇴장: "first"=사진보다 먼저, "last"=사진보다 나중 (등장은 항상 영상 먼저)
+LETTERBOX = 2.35            # 단독샷 위아래 검은 여백 비율 (영화 비율). 0이면 여백 없음
+CAPTION = True              # 세션 첫 단독샷에 세션 자막(1일차 …) 넣기
+CAPTION_POS = "하단 왼쪽"    # 상단/하단 + 왼쪽/중앙/오른쪽
+CAPTION_SIZE = 58           # 자막 글자 크기(px, 1080p 기준)
+CAPTION_FONT = ""           # 자막 글꼴 파일 경로 ("" = 기본: 맑은 고딕 굵게 등)
+CAPTION_SPACING = 0         # 자간(px, 1080p 기준). 음수면 좁게
+CAPTION_DX = 0              # 위치 미세 조정: 가로(px, +면 오른쪽)
+CAPTION_DY = 0              # 위치 미세 조정: 세로(px, +면 아래)
+CAPTION_COLOR = "#ffffff"   # 자막 색
+CAPTION_SHADOW = False      # 자막 그림자
+CAPTION_TEXTS = {}          # 폴더별 자막 글자 바꾸기 {"1일차": "첫째 날 · 여는 예배"} (없으면 폴더 이름)
+# 전환 효과 (TRANSITIONS 표의 이름). 등장·퇴장 = 칸/한장샷이 나타나고 사라질 때, 교체 = 연속샷 칸 안에서 사진이 바뀔 때
+TRANS_IN = "디졸브 (기본)"
+TRANS_CHANGE = "디졸브 (기본)"
+GRID3_ORDER = [0, 1, 2]     # 세로3장 등장 순서 (왼→오)
+VIDEO_COLUMN = 1            # 세로 연속샷에서 영상이 차지할 칸 (1=가운데, 항상 중앙)
+KB_ZOOM = 1.12              # 한장샷 줌 배율
+SINGLE_RENDER = 1.5         # 한장샷 이미지를 시퀀스의 몇 배 해상도로 준비할지 (줌 화질용)
+SINGLE_VIDEO_MAX = 150      # 연속샷에 못 들어간 영상을 한장샷으로 쓸 때 최대 길이(프레임)
+DAY_START_HOUR = 4          # 새벽 4시 전 촬영분은 전날로 침
+DUP_HAMMING = 5             # 중복 판정 민감도 (작을수록 엄격)
+BURST_SEC = 600             # 이 시간(초) 안에 찍힌 사진끼리 '비슷한 컷'인지 비교
+SCENE_SIM = 0.85            # 장면 유사도(AI, 0~1). 이 이상 + 같은 사람이면 비슷한 컷
+SCENE_SIM_NOFACE = 0.93     # 얼굴 없는 사진(풍경 등)은 이 이상이면 비슷한 컷
+SAME_FACE = 0.45            # 얼굴 유사도(0~1). 이 이상이면 같은 사람 (다른 사람은 보통 0.3 이하)
+BURST_SIM = 0.80            # 썸네일 구도(화면 배치) 유사도 기준 — 얼굴 없는 사진, 또는 AI 모델이 없을 때
+AI_FILTER = True            # 내 컴퓨터 안 AI 모델(CLIP)로 주제와 무관한 사진 골라내기
+AI_UNRELATED = 0.65         # 무관 판정 기준(0~1). 낮추면 더 많이 걸러냄(행사 사진도 걸릴 수 있음)
+GROUP_GAP = 90              # 같은 내용 묶음: 이 시간(초) 안에 이어서 찍힌 사진을 한 덩어리로
+GROUP_MERGE = 600           # 이 시간(초) 안의 이웃 덩어리는 장면이 아주 비슷하면 합침
+GROUP_MERGE_SIM = 0.85      # 덩어리 합치는 장면 유사도 기준
+GROUP_CORE_SIM = 0.80       # 묶음 평균과 이만큼 비슷해야 '확실', 아니면 '불확실'
+DARK_MEAN = 22              # 평균 밝기가 이보다 낮으면 '너무 어두움(오촬영)'
+BLUR_REL = 0.30             # 폴더 평균 선명도 대비 이 비율 미만이면 흐림
+MIN_LONG_SIDE = 1000        # 긴 변이 이보다 작으면 저화질
+CLOSE_FACE_RATIO = 0.09     # 얼굴 폭이 사진 폭의 9% 이상이면 '근접'
+PREVIEW_W = 960             # 미리보기 해상도(가로)
+FINAL_CRF = 18              # 최종 MP4 화질 (낮을수록 고화질·큰 파일)
+# ===============================================================================
+
+IMG_EXT = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".tif", ".tiff"}
+VID_EXT = {".mp4", ".mov", ".m4v", ".avi", ".mts", ".mkv"}
+DIRS = {"H_close": "가로_근접", "H_wide": "가로_전체", "V": "세로",
+        "HV": "영상_가로", "VV": "영상_세로", "X": "_제외", "XQ": "_제외_확인필요"}
+CACHE = "_분석.json"
+FPS = TIMEBASE * 1000 / 1001 if NTSC else TIMEBASE
+
+
+UNREL_KO = {"a screenshot of a phone screen": "휴대폰 화면 캡처", "a screenshot of a chat app": "채팅 캡처",
+            "a screenshot of a computer screen": "컴퓨터 화면 캡처",
+            "a photo of a printed document with text": "문서·인쇄물", "a photo of a receipt": "영수증",
+            "an internet meme with text": "인터넷 짤", "a blurry accidental photo of the floor": "바닥 오촬영",
+            "a completely dark black photo": "검은 화면", "a photo of a QR code": "QR코드",
+            "a close-up photo of a product label": "물건 라벨", "a photo of a dog": "강아지",
+            "a photo of a cat": "고양이"}
+_clip = None
+
+
+def clip_model():
+    """(세션, 관련 임베딩, 무관 임베딩, 무관 문구) — 모델이나 onnxruntime이 없으면 None."""
+    global _clip
+    if _clip is None:
+        _clip = False
+        try:
+            import onnxruntime as ort
+            m, pj = resource_dir() / "clip_vision.onnx", resource_dir() / "clip_prompts.json"
+            if not m.exists():
+                m, pj = Path(sys.argv[0]).resolve().parent / m.name, Path(sys.argv[0]).resolve().parent / pj.name
+            P = json.loads(pj.read_text(encoding="utf-8"))
+            so = ort.SessionOptions()
+            so.log_severity_level = 3
+            sess = ort.InferenceSession(str(m), so, providers=["CPUExecutionProvider"])
+            _clip = (sess, np.array(P["rel_emb"], np.float32), np.array(P["unrel_emb"], np.float32), P["unrelated"])
+        except Exception as e:
+            log(f"  ※ AI 사진 판별 모델을 못 불러와서 '주제 무관' 걸러내기는 건너뜀 ({e.__class__.__name__})")
+    return _clip or None
+
+
+def clip_unrelated(e):
+    """CLIP 임베딩 → (무관 확률, 가장 가까운 무관 문구)."""
+    sess, R, U, labels = clip_model()
+    e = np.asarray(e, np.float32)
+    lg = 100 * np.concatenate([R @ e, U @ e])
+    ex = np.exp(lg - lg.max())
+    return float(ex[len(R):].sum() / ex.sum()), labels[int(np.argmax(U @ e))]
+
+
+def clip_embed(im):
+    """사진 → 정규화된 CLIP 임베딩(512)."""
+    sess = clip_model()[0]
+    im = im.copy()
+    im.thumbnail((640, 640))
+    w, h = im.size
+    sc = 224 / min(w, h)
+    im = im.resize((max(224, round(w * sc)), max(224, round(h * sc))), Image.BICUBIC)
+    w, h = im.size
+    l, t = (w - 224) // 2, (h - 224) // 2
+    a = np.asarray(im.crop((l, t, l + 224, t + 224)), np.float32) / 255
+    a = (a - [0.48145466, 0.4578275, 0.40821073]) / [0.26862954, 0.26130258, 0.27577711]
+    e = sess.run(None, {"pixel_values": a.transpose(2, 0, 1)[None].astype(np.float32)})[0][0]
+    e = e / (np.linalg.norm(e) + 1e-9)
+    return [round(float(v), 4) for v in e]
+
+
+def apply_settings(fade=None, still_sec=None, section_shots=None, single_every=None, fps=None,
+                   video_quadrant=None, video_pair=None, video_exit=None, letterbox=None,
+                   caption=None, caption_pos=None, ai_filter=None, ai_level=None, caption_style=None,
+                   trans_in=None, trans_change=None):
+    """GUI에서 바꾼 설정 반영. fps: '29.97' | '30' | '24' | '25' | '59.94' | '60'
+    caption_style: dict(font, size, spacing, dx, dy, color, shadow, texts)"""
+    global FADE, STILL, SECTION_SHOTS, SINGLE_EVERY, TIMEBASE, NTSC, FPS, VIDEO_QUADRANT, VIDEO_PAIR
+    global VIDEO_EXIT, LETTERBOX, CAPTION, CAPTION_POS, AI_FILTER, AI_UNRELATED
+    global CAPTION_FONT, CAPTION_SIZE, CAPTION_SPACING, CAPTION_DX, CAPTION_DY, CAPTION_COLOR, CAPTION_SHADOW
+    global CAPTION_TEXTS, TRANS_IN, TRANS_CHANGE
+    if caption_style:
+        cs = caption_style
+        CAPTION_FONT = cs.get("font", CAPTION_FONT) or ""
+        CAPTION_SIZE = int(cs.get("size", CAPTION_SIZE))
+        CAPTION_SPACING = int(cs.get("spacing", CAPTION_SPACING))
+        CAPTION_DX, CAPTION_DY = int(cs.get("dx", CAPTION_DX)), int(cs.get("dy", CAPTION_DY))
+        CAPTION_COLOR = cs.get("color", CAPTION_COLOR) or "#ffffff"
+        CAPTION_SHADOW = bool(cs.get("shadow", CAPTION_SHADOW))
+        CAPTION_TEXTS = dict(cs.get("texts", CAPTION_TEXTS) or {})
+    if trans_in in TRANSITIONS or trans_in == RANDOM_FX:
+        TRANS_IN = trans_in
+    if trans_change in TRANSITIONS or trans_change == RANDOM_FX:
+        TRANS_CHANGE = trans_change
+    if ai_filter is not None:
+        AI_FILTER = bool(ai_filter)
+    if ai_level is not None:
+        AI_UNRELATED = float(ai_level)
+    if video_pair is not None:
+        VIDEO_PAIR = bool(video_pair)
+    if video_exit is not None:
+        VIDEO_EXIT = video_exit
+    if letterbox is not None:
+        LETTERBOX = float(letterbox)
+    if caption is not None:
+        CAPTION = bool(caption)
+    if caption_pos is not None:
+        CAPTION_POS = caption_pos
+    if fps is not None:
+        f = float(fps)
+        TIMEBASE, NTSC = (round(f * 1001 / 1000), True) if abs(f - round(f)) > 0.01 else (int(round(f)), False)
+        FPS = TIMEBASE * 1000 / 1001 if NTSC else TIMEBASE
+    if fade is not None:
+        FADE = int(fade)
+    if still_sec is not None:
+        STILL = int(round(float(still_sec) * TIMEBASE))
+    if section_shots is not None:
+        SECTION_SHOTS = int(section_shots)
+    if single_every is not None:
+        SINGLE_EVERY = int(single_every)
+    if video_quadrant is not None:
+        VIDEO_QUADRANT = int(video_quadrant)
+
+
+LOG_SINK = None   # GUI가 여기에 함수를 넣으면 화면에 로그가 찍힘
+
+
+def log(*a):
+    msg = " ".join(str(x) for x in a)
+    if LOG_SINK:
+        LOG_SINK(msg)
+    elif sys.stdout:
+        print(msg, flush=True)
+
+
+# ------------------------------- 분석 -------------------------------
+def is_media(p):
+    return p.is_file() and not p.name.startswith(".") and p.suffix.lower() in IMG_EXT | VID_EXT
+
+
+def kind_of(p):
+    return "video" if p.suffix.lower() in VID_EXT else "image"
+
+
+def resource_dir():
+    """실행 파일(PyInstaller)로 묶였을 때는 내부 임시 폴더, 아니면 이 파일이 있는 폴더."""
+    return Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+
+
+def find_ffmpeg():
+    try:
+        import imageio_ffmpeg          # 실행 파일에 ffmpeg가 함께 들어 있음
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return shutil.which("ffmpeg") or "ffmpeg"
+
+
+FFMPEG = None
+NO_WINDOW = {"creationflags": 0x08000000} if sys.platform == "win32" else {}   # 윈도우에서 검은 창 안 뜨게
+
+
+def ffmpeg_exe():
+    global FFMPEG
+    if FFMPEG is None:
+        FFMPEG = find_ffmpeg()
+    return FFMPEG
+
+
+def ffprobe(p):
+    """ffmpeg -i 출력에서 해상도·회전·길이·촬영시각을 읽음 (ffprobe 없이)."""
+    import re
+    try:
+        r = subprocess.run([ffmpeg_exe(), "-hide_banner", "-i", str(p)], capture_output=True,
+                           encoding="utf-8", errors="replace", **NO_WINDOW)
+    except OSError:
+        return None
+    txt = r.stderr
+    m = re.search(r"Stream #\S+.*?Video: .*?, (\d{2,5})x(\d{2,5})[ ,\[]", txt)
+    if not m:
+        return None
+    w, h = int(m.group(1)), int(m.group(2))
+    rot = 0
+    m2 = re.search(r"rotation of (-?[\d.]+) degrees", txt) or re.search(r"rotate\s*:\s*(-?\d+)", txt)
+    if m2:
+        rot = int(round(float(m2.group(1))))
+    if abs(rot) % 180 == 90:
+        w, h = h, w
+    dur = 0.0
+    m3 = re.search(r"Duration: (\d+):(\d+):([\d.]+)", txt)
+    if m3:
+        dur = int(m3.group(1)) * 3600 + int(m3.group(2)) * 60 + float(m3.group(3))
+    t = None
+    m4 = re.search(r"creation_time\s*:\s*(\S+)", txt)
+    if m4:
+        try:
+            t = dt.datetime.fromisoformat(m4.group(1).replace("Z", "+00:00"))
+            t = t.astimezone().replace(tzinfo=None) if t.tzinfo else t
+            if t.year < 2000:
+                t = None
+        except ValueError:
+            t = None
+    return dict(w=w, h=h, dur=dur, time=t)
+
+
+def exif_time(im):
+    try:
+        ex = im.getexif()
+        s = ex.get_ifd(0x8769).get(36867) or ex.get(306)
+        return dt.datetime.strptime(str(s).strip()[:19], "%Y:%m:%d %H:%M:%S") if s else None
+    except Exception:
+        return None
+
+
+_NAME_TIME = None
+
+
+def name_time(p):
+    """파일 이름 속 날짜·시각 (예: 20261030_103406, IMG_20261030_103406, KakaoTalk_20261030_103406123,
+    Screenshot_2026-10-30-10-34-06, 2026-10-30 10.34.06). 시각이 없으면 그날 정오."""
+    import re
+    global _NAME_TIME
+    if _NAME_TIME is None:
+        _NAME_TIME = re.compile(r"(?<!\d)(20\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])"
+                                r"(?:[ _\-T.]?([01]\d|2[0-3])[-_.:]?([0-5]\d)[-_.:]?([0-5]\d))?")
+    for m in _NAME_TIME.finditer(Path(p).stem):
+        try:
+            y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            if m.group(4):
+                return dt.datetime(y, mo, d, int(m.group(4)), int(m.group(5)), int(m.group(6)))
+            return dt.datetime(y, mo, d, 12, 0, 0)
+        except ValueError:
+            continue
+    return None
+
+
+def fallback_time(p):
+    """촬영 정보가 없을 때: 파일 이름의 날짜 → 없으면 파일 수정 시각."""
+    return name_time(p) or dt.datetime.fromtimestamp(Path(p).stat().st_mtime)
+
+
+_face = None
+
+
+def detect_faces(im):
+    """얼굴 위치 (정규화된 cx, cy, w, h) 목록. OpenCV 없으면 빈 목록."""
+    global _face
+    if cv2 is None or _face is False or not hasattr(cv2, "CascadeClassifier"):
+        return []
+    if _face is None:
+        name = "haarcascade_frontalface_default.xml"
+        cands = [resource_dir() / name, Path(sys.argv[0]).resolve().parent / name]
+        if hasattr(cv2, "data"):
+            cands.insert(0, Path(cv2.data.haarcascades) / name)
+        _face = False
+        for c in cands:
+            if c.exists():
+                clf = cv2.CascadeClassifier(str(c))
+                if not clf.empty():
+                    _face = clf
+                    break
+        if _face is False:
+            log(f"  ※ 얼굴 인식 파일({name})을 못 찾음 → 가로 사진은 전부 '가로_전체'로 분류. "
+                "이 파일을 프로그램 옆에 두면 됨")
+            return []
+    g = im.convert("L")
+    g.thumbnail((900, 900))
+    a = np.asarray(g)
+    found = _face.detectMultiScale(a, scaleFactor=1.1, minNeighbors=6,
+                                   minSize=(max(20, a.shape[1] // 40),) * 2)
+    gw, gh = g.size
+    return [((x + w / 2) / gw, (y + h / 2) / gh, w / gw, h / gh) for (x, y, w, h) in found]
+
+
+_eye = None
+
+
+def eyes_open(im, faces):
+    """얼굴마다 눈이 보이는지(뜬 눈) 검사 → 눈이 2개 잡힌 얼굴 수. OpenCV 없으면 None."""
+    global _eye
+    if not faces or cv2 is None or _eye is False or not hasattr(cv2, "CascadeClassifier"):
+        return None
+    if _eye is None:
+        name = "haarcascade_eye.xml"
+        cands = [resource_dir() / name, Path(sys.argv[0]).resolve().parent / name]
+        if hasattr(cv2, "data"):
+            cands.insert(0, Path(cv2.data.haarcascades) / name)
+        _eye = False
+        for c in cands:
+            if c.exists():
+                clf = cv2.CascadeClassifier(str(c))
+                if not clf.empty():
+                    _eye = clf
+                    break
+        if _eye is False:
+            return None
+    g = np.asarray(im.convert("L"))
+    H0, W0 = g.shape
+    n = 0
+    for cx, cy, fw, fh in faces:
+        x0, y0 = int((cx - fw / 2) * W0), int((cy - fh / 2) * H0)
+        x1, y1 = int((cx + fw / 2) * W0), int((cy) * H0)          # 얼굴 위쪽 절반
+        roi = g[max(0, y0):max(0, y1), max(0, x0):max(0, x1)]
+        if roi.shape[0] < 12 or roi.shape[1] < 24:
+            continue
+        if roi.shape[1] > 300:
+            sc = 300 / roi.shape[1]
+            roi = cv2.resize(roi, (300, max(12, int(roi.shape[0] * sc))))
+        found = _eye.detectMultiScale(roi, scaleFactor=1.1, minNeighbors=5,
+                                      minSize=(max(6, roi.shape[1] // 8),) * 2)
+        if len(found) >= 2:
+            n += 1
+    return n
+
+
+_fid = None
+
+
+def face_ids(im):
+    """얼굴 인식(YuNet 검출 + SFace 특징) → 큰 얼굴 순 최대 3개 [얼굴폭비율, 특징128]. 모델 없으면 None."""
+    global _fid
+    if cv2 is None or _fid is False or not hasattr(cv2, "FaceDetectorYN"):
+        return None
+    if _fid is None:
+        _fid = False
+        for base in (resource_dir(), Path(sys.argv[0]).resolve().parent):
+            d, r = base / "face_detect_yunet.onnx", base / "face_recog_sface.onnx"
+            if d.exists() and r.exists():
+                try:
+                    _fid = (cv2.FaceDetectorYN.create(str(d), "", (320, 320), 0.8, 0.3, 5000),
+                            cv2.FaceRecognizerSF.create(str(r), ""))
+                except Exception:
+                    _fid = False
+                break
+        if _fid is False:
+            log("  ※ 얼굴 인식 모델을 못 찾아서 '같은 사람' 비교 없이 구도만으로 비슷한 컷을 판단")
+            return None
+    det, rec = _fid
+    small = im.copy()
+    small.thumbnail((1280, 1280))
+    bgr = cv2.cvtColor(np.asarray(small), cv2.COLOR_RGB2BGR)
+    det.setInputSize((bgr.shape[1], bgr.shape[0]))
+    _, faces = det.detect(bgr)
+    out = []
+    if faces is not None:
+        for fc in sorted(faces, key=lambda r: -r[2] * r[3])[:3]:
+            if fc[2] / bgr.shape[1] < 0.02:
+                continue
+            ft = rec.feature(rec.alignCrop(bgr, fc)).flatten()
+            ft = ft / (np.linalg.norm(ft) + 1e-9)
+            out.append([round(float(fc[2] / bgr.shape[1]), 4), [round(float(v), 4) for v in ft]])
+    return out
+
+
+def signature(im):
+    """구도 비교용 작은 흑백 썸네일(24x24, 평균0·분산1로 정규화)."""
+    g = np.asarray(im.convert("L").resize((24, 24), Image.BILINEAR), dtype=np.float32)
+    g = (g - g.mean()) / (g.std() + 1e-6)
+    return [round(float(v), 3) for v in g.flatten()]
+
+
+def analyze(p):
+    if kind_of(p) == "video":
+        info = ffprobe(p) or dict(w=1920, h=1080, dur=0, time=None)
+        t = info["time"] or fallback_time(p)
+        return dict(kind="video", w=info["w"], h=info["h"], dur=info["dur"], time=t.isoformat())
+    with Image.open(p) as raw:
+        t = exif_time(raw) or fallback_time(p)
+        im = ImageOps.exif_transpose(raw).convert("RGB")
+    w, h = im.size
+    g = im.convert("L")
+    g.thumbnail((512, 512))
+    a = np.asarray(g, dtype=np.float32)
+    lap = -4 * a[1:-1, 1:-1] + a[:-2, 1:-1] + a[2:, 1:-1] + a[1:-1, :-2] + a[1:-1, 2:]
+    d = np.asarray(im.convert("L").resize((9, 8), Image.LANCZOS), dtype=np.int16)
+    bits = (d[:, 1:] > d[:, :-1]).flatten()
+    faces = detect_faces(im)
+    return dict(kind="image", w=w, h=h, time=t.isoformat(), sharp=float(lap.var()),
+                hash=int("".join("1" if b else "0" for b in bits), 2), faces=faces,
+                eyes=eyes_open(im, faces), sig=signature(im), bright=float(a.mean()))
+
+
+def load_cache(folder):
+    f = folder / CACHE
+    return json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
+
+
+def save_cache(folder, c):
+    (folder / CACHE).write_text(json.dumps(c, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def unique_dest(d, name):
+    p = d / name
+    i = 2
+    while p.exists():
+        p = d / f"{Path(name).stem}_{i}{Path(name).suffix}"
+        i += 1
+    return p
+
+
+# ------------------------- 1. 카테고리별 정리 -------------------------
+UNSURE = "_날짜확인필요"
+
+
+def cmd_organize(src, out, by="date", label_fmt="{n}일차"):
+    """label_fmt: {n}=일차 번호, {m}=월, {d}=일, {date}=YYYY-MM-DD"""
+    src, out = Path(src), Path(out)
+    files = sorted(p for p in src.rglob("*") if is_media(p))
+    if not files:
+        sys.exit(f"{src} 에 사진/영상이 없습니다.")
+    out.mkdir(parents=True, exist_ok=True)
+    rows = []
+    day = lambda t: (t - dt.timedelta(hours=DAY_START_HOUR)).date()
+    if by == "date":
+        times = {p: shot_time(p) for p in files}
+        sure_days = {day(t) for t, ok in times.values() if ok}
+        days = sorted({day(t) for t, ok in times.values() if ok or not sure_days or day(t) in sure_days})
+        label = {d: label_fmt.format(n=i, m=d.month, d=d.day, date=d.isoformat()) for i, d in enumerate(days, 1)}
+        for p in files:
+            d = day(times[p][0])
+            # 촬영 정보도 이름 속 날짜도 없고, 파일 날짜가 행사 날짜와 안 맞으면 → 사람이 확인
+            rows.append((p, label.get(d, UNSURE), d.isoformat()))
+    else:  # folder: 보낸 사람이 만든 첫 번째 하위 폴더 이름 = 행사/주제
+        loose = []
+        when = {}
+        for p in files:
+            rel = p.relative_to(src).parts
+            if len(rel) > 1:
+                rows.append((p, rel[0], ""))
+            else:
+                loose.append(p)
+        if loose:
+            # 폴더 밖에 흩어진 파일 → 촬영 날짜가 같은 폴더로 (같은 날 폴더가 여럿이면 시각이 가장 가까운 폴더)
+            def when_of(p):
+                if p not in when:
+                    when[p] = shot_time(p)
+                return when[p]
+            spans = {}
+            for p, cat, _ in rows:
+                t, ok = when_of(p)
+                if ok:
+                    spans.setdefault(cat, []).append(t)
+            for p in loose:
+                t, ok = when_of(p)
+                cand = [(min(abs((t - x).total_seconds()) for x in ts), c)
+                        for c, ts in spans.items() if any(day(x) == day(t) for x in ts)]
+                cat = min(cand)[1] if cand else ("기타" if ok else UNSURE)
+                rows.append((p, cat, day(t).isoformat()))
+                log(f"  폴더 밖 파일 {p.name} → {cat}")
+    log_rows = []
+    for p, cat, d in rows:
+        dest_dir = out / cat
+        dest_dir.mkdir(exist_ok=True)
+        dest = unique_dest(dest_dir, p.name)
+        shutil.copy2(p, dest)
+        log_rows.append([str(p), cat, d, dest.name])
+    with open(out / "_정리기록.csv", "w", newline="", encoding="utf-8-sig") as f:
+        csv.writer(f).writerows([["원본", "카테고리", "날짜", "파일명"]] + log_rows)
+    cats = sorted({r[1] for r in rows}, key=natural_key)
+    for c in cats:
+        log(f"  {c}: {sum(1 for r in rows if r[1] == c)}개")
+    if UNSURE in cats:
+        log(f"  ※ 촬영 날짜를 알 수 없는 파일은 {UNSURE} 폴더에 모았습니다. 맞는 폴더로 옮겨 주세요.")
+    return [out / c for c in cats if c != UNSURE]
+
+
+def shot_time(p):
+    """(촬영 시각, 믿을 만한지). 사진 정보/영상 정보 → 파일 이름 날짜 → 파일 수정 시각(믿기 어려움)."""
+    t = None
+    try:
+        if kind_of(p) == "video":
+            info = ffprobe(p)
+            t = info and info["time"]
+        else:
+            with Image.open(p) as im:
+                t = exif_time(im)
+    except Exception:
+        t = None
+    t = t or name_time(p)
+    if t:
+        return t, True
+    return dt.datetime.fromtimestamp(p.stat().st_mtime), False
+
+
+def analyze_time_only(p):
+    return shot_time(p)[0].isoformat()
+
+
+def natural_key(s):
+    import re
+    return [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", str(s))]
+
+
+# ------------------- 2. 선별(중복/흐림/저화질) + 분류 -------------------
+def content_groups(items):
+    """같은 날 연속으로 찍힌 같은 내용(순서) 사진 묶기. items: [(이름, 분석정보)] (CLIP 있는 사진).
+    반환: {이름: (묶음번호, 확실여부)}. 2장 이상인 묶음만."""
+    items = sorted(items, key=lambda x: x[1]["time"])
+    t = {n: dt.datetime.fromisoformat(a["time"]) for n, a in items}
+    bursts = []
+    for n, a in items:
+        if bursts and (t[n] - t[bursts[-1][-1][0]]).total_seconds() <= GROUP_GAP:
+            bursts[-1].append((n, a))
+        else:
+            bursts.append([(n, a)])
+
+    def cent(b):
+        c = np.mean([np.asarray(a["clip"]) for _, a in b], 0)
+        return c / (np.linalg.norm(c) + 1e-9)
+    merged = []
+    for b in bursts:
+        if merged:
+            prev = merged[-1]
+            gap = (t[b[0][0]] - t[prev[-1][0]]).total_seconds()
+            if gap <= GROUP_MERGE and float(cent(prev) @ cent(b)) >= GROUP_MERGE_SIM:
+                merged[-1] = prev + b
+                continue
+        merged.append(b)
+    out, gno = {}, 0
+    for g in merged:
+        if len(g) < 2:
+            continue
+        gno += 1
+        c = cent(g)
+        for n, a in g:
+            out[n] = (gno, float(np.asarray(a["clip"]) @ c) >= GROUP_CORE_SIM)
+    return out
+
+
+def similar_shot(a, b):
+    """같은 사람이 같은 구도로 찍힌 사진인지. 구도가 같아도 사람이 다르면 False."""
+    if (a["w"] >= a["h"]) != (b["w"] >= b["h"]):
+        return False
+    fa, fb = a.get("fid"), b.get("fid")
+    if a.get("clip") and b.get("clip") and fa is not None and fb is not None:
+        scene = float(np.dot(a["clip"], b["clip"]))
+        if fa and fb:
+            same = float(np.dot(fa[0][1], fb[0][1])) >= SAME_FACE        # 가장 큰 얼굴이 같은 사람?
+            return same and scene >= SCENE_SIM and abs(len(fa) - len(fb)) <= 1
+        if fa or fb:
+            return False
+        # 얼굴 없는 사진(뒷모습·풍경)은 장면도 같고 화면 배치(구도)까지 거의 같아야 함
+        sa, sb = a.get("sig"), b.get("sig")
+        comp = float(np.dot(np.asarray(sa), np.asarray(sb)) / len(sa)) if sa and sb else 0
+        return scene >= SCENE_SIM_NOFACE and comp >= BURST_SIM
+    # AI 모델이 없을 때: 썸네일 구도 + 얼굴 위치
+    sa, sb = a.get("sig"), b.get("sig")
+    if not sa or not sb:
+        return False
+    sim = float(np.dot(np.asarray(sa), np.asarray(sb)) / len(sa))
+    if sim < BURST_SIM:
+        return False
+    fa, fb = a.get("faces") or [], b.get("faces") or []
+    if abs(len(fa) - len(fb)) > 1:
+        return False
+    if fa and fb:
+        ma, mb = max(fa, key=lambda f: f[2]), max(fb, key=lambda f: f[2])
+        if abs(ma[0] - mb[0]) > 0.12 or abs(ma[1] - mb[1]) > 0.12:
+            return False
+        if not 0.7 <= ma[2] / max(mb[2], 1e-6) <= 1.43:
+            return False
+    elif fa or fb:
+        return sim >= BURST_SIM + 0.08
+    return True
+
+
+def cmd_sort(folder):
+    folder = Path(folder)
+    cache = load_cache(folder)
+    files = [p for p in sorted(folder.iterdir()) if is_media(p)]
+    if not files:
+        log(f"  {folder.name}: 분류할 새 파일 없음")
+        return
+    for i, p in enumerate(files, 1):
+        old = cache.get(p.name)
+        if old is None or (old.get("kind") == "image" and "sig" not in old):
+            cache[p.name] = analyze(p)
+        if i % 25 == 0:
+            log(f"  분석 {i}/{len(files)}")
+    imgs = [p for p in files if cache[p.name]["kind"] == "image"]
+
+    # 주제와 무관해 보이는 사진 → _제외_확인필요 (삭제 아님, 사람이 확인)
+    suspect = {}
+    for p in imgs:
+        a = cache[p.name]
+        if a.get("bright", 255) < DARK_MEAN:
+            suspect[p] = "너무 어두움(오촬영?)"
+    # AI 분석 (장면 임베딩 + 얼굴 인식) — 한 번 하면 _분석.json에 저장
+    have_clip = bool(imgs) and clip_model() is not None
+    todo = [p for p in imgs if (have_clip and "clip" not in cache[p.name]) or "fid" not in cache[p.name]]
+    if todo:
+        log(f"  AI로 사진 내용·얼굴 분석 중… ({len(todo)}장)")
+    for i, p in enumerate(todo, 1):
+        a = cache[p.name]
+        try:
+            with Image.open(p) as raw:
+                im = ImageOps.exif_transpose(raw).convert("RGB")
+            if have_clip and "clip" not in a:
+                a["clip"] = clip_embed(im)
+            if "fid" not in a:
+                a["fid"] = face_ids(im)
+        except Exception as e:
+            log(f"  ※ {p.name} 분석 실패: {e.__class__.__name__}")
+            a.setdefault("fid", None)
+        if i % 50 == 0:
+            log(f"  AI 분석 {i}/{len(todo)}")
+    if AI_FILTER and have_clip:
+        for p in imgs:
+            a = cache[p.name]
+            if "clip" not in a:
+                continue
+            a["ai_pu"], a["ai_top"] = clip_unrelated(a["clip"])
+            if a["ai_pu"] >= AI_UNRELATED and p not in suspect:
+                suspect[p] = f"주제 무관 의심({UNREL_KO.get(a['ai_top'], a['ai_top'])}, {a['ai_pu']:.0%})"
+    reason = dict(suspect)
+
+    # 저화질 / 흐림
+    sharp = [cache[p.name]["sharp"] for p in imgs]
+    med = float(np.median(sharp)) if sharp else 0
+    for p in imgs:
+        a = cache[p.name]
+        if p in suspect:
+            continue
+        if max(a["w"], a["h"]) < MIN_LONG_SIDE:
+            reason[p] = "저화질"
+        elif a["sharp"] < BLUR_REL * med:
+            reason[p] = "흐림"
+    for p in files:
+        if cache[p.name]["kind"] == "video" and cache[p.name]["dur"] < 1.0:
+            reason[p] = "너무 짧은 영상"
+
+    # 중복 (비슷한 사진 묶음 중 가장 선명한 것만 남김)
+    cand = [p for p in imgs if p not in reason]
+    parent = {p: p for p in cand}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+    for i, a in enumerate(cand):
+        for b in cand[i + 1:]:
+            if bin(cache[a.name]["hash"] ^ cache[b.name]["hash"]).count("1") <= DUP_HAMMING:
+                parent[find(a)] = find(b)
+    same_group = {p: find(p) for p in cand}
+    # 비슷한 컷: 짧은 시간 안에 같은 방향·비슷한 구도·비슷한 얼굴 배치
+    by_time = sorted(cand, key=lambda p: cache[p.name]["time"])
+    tparse = {p: dt.datetime.fromisoformat(cache[p.name]["time"]) for p in cand}
+    for i, a in enumerate(by_time):
+        for b in by_time[i + 1:]:
+            if (tparse[b] - tparse[a]).total_seconds() > BURST_SEC:
+                break
+            if similar_shot(cache[a.name], cache[b.name]):
+                parent[find(a)] = find(b)
+    groups = {}
+    for p in cand:
+        groups.setdefault(find(p), []).append(p)
+
+    def score(p):
+        a = cache[p.name]
+        nf = len(a.get("faces") or [])
+        eyes = (a["eyes"] / nf) if (nf and a.get("eyes") is not None) else 0
+        return (eyes, a["sharp"], a["w"] * a["h"])
+    for g in groups.values():
+        if len(g) > 1:
+            best = max(g, key=score)
+            for p in g:
+                if p != best:
+                    exact = same_group[p] == same_group[best] and \
+                        bin(cache[p.name]["hash"] ^ cache[best.name]["hash"]).count("1") <= DUP_HAMMING
+                    reason[p] = f"{'중복' if exact else '비슷한 컷'}({best.name})"
+
+    # 같은 내용 묶음 (남는 사진만, 영상은 가까운 시각의 묶음에 붙임)
+    kept = [p for p in imgs if p not in suspect and "clip" in cache[p.name]]   # 비슷한 컷도 묶음 판단엔 씀
+    groups = content_groups([(p.name, cache[p.name]) for p in kept])
+    for p in files:
+        cache[p.name].pop("group", None)
+    for n, (g, sure) in groups.items():
+        cache[n]["group"] = g if sure else None
+    gt = {}
+    for n, (g, sure) in groups.items():
+        gt.setdefault(g, []).append(dt.datetime.fromisoformat(cache[n]["time"]))
+    for p in files:
+        a = cache[p.name]
+        if a["kind"] == "video" and p not in reason:
+            vt = dt.datetime.fromisoformat(a["time"])
+            for g, ts in gt.items():
+                if min(ts) - dt.timedelta(seconds=GROUP_GAP) <= vt <= max(ts) + dt.timedelta(seconds=GROUP_GAP):
+                    a["group"] = g
+                    groups[p.name] = (g, True)
+                    break
+    if groups:
+        log(f"  같은 내용 묶음 {len(gt)}개 (확실 {sum(1 for v in groups.values() if v[1])}장, "
+            f"불확실 {sum(1 for v in groups.values() if not v[1])}장)")
+
+    rows = []
+    for p in files:
+        a = cache[p.name]
+        if p in suspect:
+            cat = "XQ"
+        elif p in reason:
+            cat = "X"
+        elif a["kind"] == "video":
+            cat = "HV" if a["w"] >= a["h"] else "VV"
+        elif a["w"] < a["h"]:
+            cat = "V"
+        else:
+            big = max((f[2] for f in a["faces"]), default=0)
+            cat = "H_close" if big >= CLOSE_FACE_RATIO else "H_wide"
+        d = folder / DIRS[cat]
+        d.mkdir(exist_ok=True)
+        shutil.move(str(p), str(d / p.name))
+        g = groups.get(p.name)
+        rows.append([p.name, DIRS[cat], reason.get(p, ""),
+                     "" if not g else f"묶음{g[0]}" + ("" if g[1] else "(불확실)"),
+                     round(a.get("sharp", 0), 1), len(a.get("faces", [])), a["time"]])
+    save_cache(folder, cache)
+    with open(folder / "_분류결과.csv", "w", newline="", encoding="utf-8-sig") as f:
+        csv.writer(f).writerows([["파일", "분류", "제외사유", "내용묶음", "선명도", "얼굴수", "촬영시각"]] + rows)
+    cnt = {}
+    for r in rows:
+        cnt[r[1]] = cnt.get(r[1], 0) + 1
+    log(f"  {folder.name}: " + ", ".join(f"{k} {v}" for k, v in cnt.items()))
+    if cv2 is None:
+        log("  ※ opencv-python 미설치 → 가로 사진이 전부 '가로_전체'로 분류됨")
+
+
+# ----------------------------- 3. 샷 구성 -----------------------------
+class Item:
+    def __init__(self, path, a, cat):
+        self.path, self.a, self.cat = path, a, cat
+        self.time = dt.datetime.fromisoformat(a["time"])
+        self.is_video = a["kind"] == "video"
+        self.frames = int(a.get("dur", 0) * FPS)
+        self.group = a.get("group")
+
+    @property
+    def name(self):
+        return self.path.name
+
+
+def gather(folder):
+    cache = load_cache(folder)
+    pools = {k: [] for k in DIRS if k not in ("X", "XQ")}
+    changed = False
+    for k in pools:
+        d = folder / DIRS[k]
+        if not d.is_dir():
+            continue
+        for p in sorted(d.iterdir()):
+            if not is_media(p):
+                continue
+            if p.name not in cache:
+                cache[p.name] = analyze(p)
+                changed = True
+            a = cache[p.name]
+            # 사용자가 폴더를 옮겼으면 폴더 기준을 따름 (사진/영상 종류는 실제 파일 기준)
+            if (a["kind"] == "video") != (k in ("HV", "VV")):
+                k2 = ("HV" if a["w"] >= a["h"] else "VV") if a["kind"] == "video" else ("V" if a["w"] < a["h"] else "H_wide")
+                pools[k2].append(Item(p, a, k2))
+            else:
+                pools[k].append(Item(p, a, k))
+    if changed:
+        save_cache(folder, cache)
+    for v in pools.values():
+        v.sort(key=lambda it: it.time)
+    return pools
+
+
+def video_need(k, n_slots):
+    """연속샷 k샷 동안 칸을 지키려면 영상이 몇 프레임 필요한지."""
+    return k * STILL + (0 if VIDEO_EXIT == "first" else n_slots * FADE)
+
+
+def make_sections(photos, videos, orient, n_slots):
+    """사진·영상을 시간순으로 연속샷 섹션으로 묶음.
+    영상은 섹션 내내 칸을 차지(가로 연속샷은 1개 또는 대칭 2개). 연속샷에 못 들어간 영상은 한장샷으로."""
+    photos, videos = list(photos), list(videos)
+    secs, leftover_v = [], []
+    # 가장 짧은 구성(1샷)도 못 채우는 짧은 영상은 한장샷으로
+    min_len = video_need(1, n_slots)
+    leftover_v += [v for v in videos if v.frames < min_len]
+    videos = [v for v in videos if v.frames >= min_len]
+    max_v = 2 if (orient == "H" and VIDEO_PAIR) else 1
+    i, pair_no = 0, 0
+    while i < len(photos):
+        rest = len(photos) - i
+        need_plain = n_slots * SECTION_SHOTS
+        last_chunk = i + need_plain >= len(photos)
+        t_end = photos[min(i + need_plain, len(photos)) - 1].time
+        nv = 0
+        est_secs = max(1, rest // ((n_slots - 1) * SECTION_SHOTS))
+        # 세로 연속샷은 '가운데 영상' 구성이 가장 보기 좋아서, 영상이 남아 있으면 최대한 매 섹션에 넣음
+        prefer = orient == "V" and len(videos) >= 1
+        if videos and (videos[0].time <= t_end or last_chunk or prefer):
+            nv = 1
+            if max_v == 2 and len(videos) >= 2:
+                in_time = videos[1].time <= t_end or last_chunk
+                if in_time or len(videos) > est_secs:   # 영상이 남아돌면 2개씩
+                    nv = 2
+        while True:
+            vids = videos[:nv]
+            per = n_slots - nv
+            k = SECTION_SHOTS
+            for v in vids:
+                k = min(k, (v.frames - video_need(0, n_slots)) // STILL)
+            k = min(k, rest // per)
+            if k >= 1 or nv == 0:
+                break
+            nv -= 1
+        if k < 1:
+            break
+        # 같은 내용 묶음이 바뀌는 곳에서 연속샷을 끊어, 한 연속샷엔 가능한 한 한 묶음만
+        g0 = photos[i].group
+        if g0 is not None:
+            b = next((j for j in range(per * k) if photos[i + j].group != g0), None)
+            if b is not None and b >= per:
+                k = b // per
+        del videos[:nv]
+        if nv == 2:
+            vslots = list(VIDEO_PAIRS[pair_no % len(VIDEO_PAIRS)])
+            pair_no += 1
+        elif nv == 1:
+            vslots = [VIDEO_QUADRANT if orient == "H" else VIDEO_COLUMN]
+        else:
+            vslots = []
+        take = photos[i:i + per * k]
+        i += per * k
+        gs = [x.group for x in take if x.group is not None]
+        secs.append(dict(kind="grid", orient=orient, n=n_slots, k=k, videos=vids, vslots=vslots,
+                         photos=take, time=take[len(take) // 2].time,
+                         group=max(set(gs), key=gs.count) if gs else None))
+    leftover_v.extend(videos)
+    leftover_v.sort(key=lambda it: it.time)
+    return secs, photos[i:], leftover_v
+
+
+def interleave(a, b):
+    """두 섹션 목록을 최대한 번갈아 섞음 (개수가 다르면 적은 쪽을 많은 쪽 사이사이에 고르게)."""
+    if len(a) < len(b):
+        a, b = b, a
+    if not b:
+        return list(a)
+    gaps = len(a) - 1
+    if len(b) > gaps:                       # 거의 같은 개수 → 그냥 교대로
+        out = []
+        for i in range(len(a)):
+            out.append(a[i])
+            if i < len(b):
+                out.append(b[i])
+        return out + b[len(a):]
+    pos = sorted({min(gaps, max(1, round((j + 1) * (gaps + 1) / (len(b) + 1)))) for j in range(len(b))})
+    while len(pos) < len(b):                # 반올림 충돌 시 빈 틈 채우기
+        pos.append(next(g for g in range(1, gaps + 1) if g not in pos))
+        pos.sort()
+    out, j = [], 0
+    for i, s in enumerate(a):
+        if j < len(b) and i == pos[j]:
+            out.append(b[j])
+            j += 1
+        out.append(s)
+    return out
+
+
+def plan(folder):
+    pools = gather(folder)
+    est = len(pools["H_close"] + pools["H_wide"]) / (4 * SECTION_SHOTS) + len(pools["V"]) / (3 * SECTION_SHOTS)
+    n_single = min(len(pools["H_wide"]), math.ceil(est / SINGLE_EVERY) + (1 if OPEN_WITH_SINGLE else 0))
+    # 한장샷 확보 수·방식을 바꿔 가며 가장 좋은 구성을 고름.
+    # 점수: 꼭 필요한 한장샷 자리(맨 앞·같은 종류 사이) 비움 3점, 못 쓴 사진·영상 2점, 한장샷 1개 0.4점 (낮을수록 좋음)
+    best = None
+    for ns in range(n_single, -1, -1):
+        for extra_ok in (False, True):
+            final, unused, extra, missing = _plan(pools, ns, extra_ok)
+            n_single_used = sum(1 for x in final if x["kind"] != "grid")
+            score = 3 * missing + 2 * len(unused) + 0.4 * n_single_used
+            if best is None or score < best[0]:
+                best = (score, final, unused)
+    return best[1], best[2]
+
+
+def content_blocks(items):
+    """시간순 자료를 '같은 내용 묶음' 단위 블록으로 나눔. 묶음 없는 자료는 이웃끼리 한 블록.
+    묶음 사이에 끼인 불확실/묶음없음 자료가 앞뒤 같은 묶음이면 그 묶음으로 봄."""
+    items = sorted(items, key=lambda it: it.time)
+    g = [it.group for it in items]
+    for i in range(len(items)):
+        if g[i] is None:
+            prev = next((g[j] for j in range(i - 1, -1, -1) if g[j] is not None), None)
+            nxt = next((g[j] for j in range(i + 1, len(items)) if g[j] is not None), None)
+            if prev is not None and prev == nxt:
+                g[i] = prev
+    blocks = []
+    for it, gi in zip(items, g):
+        if blocks and blocks[-1][0] == gi:
+            blocks[-1][1].append(it)
+        else:
+            blocks.append([gi, [it]])
+    return [b[1] for b in blocks]
+
+
+def layout_blocks(hp, vp, hv, vv):
+    """같은 내용끼리 붙어 나오도록 블록(묶음)마다 가로·세로 연속샷을 만들어 시간순으로 이어 붙임.
+    블록에서 샷 하나를 못 채우고 남은 사진은 다음 블록으로 넘겨 함께 씀."""
+    seq, h_single = [], []
+    ch, cv, chv, cvv = [], [], [], []
+    blocks = content_blocks(list(hp) + list(vp) + list(hv) + list(vv))
+    hset, vset, hvset = set(map(id, hp)), set(map(id, vp)), set(map(id, hv))
+    for bi, b in enumerate(blocks):
+        last = bi == len(blocks) - 1
+        cv_prev, cvv_prev, ch_prev, chv_prev = list(cv), list(cvv), list(ch), list(chv)
+        bh = ch + [x for x in b if id(x) in hset]
+        bv = cv + [x for x in b if id(x) in vset]
+        bhv = chv + [x for x in b if id(x) in hvset]
+        bvv = cvv + [x for x in b if x.is_video and id(x) not in hvset]
+        if not last and len(bh) < 4 and len(bv) < 3:      # 너무 작은 블록은 다음 블록과 함께
+            ch, cv, chv, cvv = bh, bv, bhv, bvv
+            continue
+        hsec, ch, chv = make_sections(sorted(bh, key=lambda it: it.time), sorted(bhv, key=lambda it: it.time), "H", 4)
+        # 남은 가로 사진(샷 하나 못 채움)은 다음 묶음 맨 앞 연속샷에 함께 (한장샷을 늘리지 않으려고)
+        vsec, cv, cvv = make_sections(sorted(bv, key=lambda it: it.time), sorted(bvv, key=lambda it: it.time), "V", 3)
+        part = interleave(hsec, vsec)
+        carried = set(map(id, cv_prev + cvv_prev + ch_prev + chv_prev))
+        first = [x for x in part if any(id(y) in carried for y in x["photos"] + x["videos"])]
+        if first:      # 앞 묶음에서 넘어온 사진이 든 연속샷은 앞 묶음 바로 뒤(블록 맨 앞)에
+            part = first + [x for x in part if x not in first]
+        elif part and seq and part[0]["orient"] == seq[-1]["orient"]:     # 블록 경계에서도 가로·세로 번갈아
+            k = next((i for i, x in enumerate(part) if x["orient"] != seq[-1]["orient"]), None)
+            if k is not None:
+                part.insert(0, part.pop(k))
+        seq += part
+    return seq, h_single + ch, cv, chv, cvv
+
+
+def _plan(pools, n_single, extra_ok=False):
+    hp = pools["H_close"] + pools["H_wide"]
+    vp = pools["V"]
+    # 한장샷용으로 '가로_전체' 사진을 미리 일부 확보
+    wide = pools["H_wide"]
+    # 같은 내용 묶음마다 크기에 비례해 고르게 (묶음 근처에 그 묶음 사진이 한장샷으로 나오도록)
+    reserve = []
+    if n_single and wide:
+        wset = set(map(id, wide))
+        allp = hp + vp
+        for b in content_blocks(allp):
+            bw = [x for x in b if id(x) in wset]
+            if not bw:
+                continue
+            k = min(len(bw), max(1, round(n_single * len(b) / max(1, len(allp)))))
+            # 한장샷은 여러 사람이 나온 단체 사진 우선 (얼굴 수 많은 순), 같으면 시간상 고르게
+            spread = {id(x): abs(i / max(1, len(bw) - 1) - 0.5) for i, x in enumerate(bw)}
+            pick = sorted(bw, key=lambda x: (-min(len(x.a.get("faces") or []), 6), spread[id(x)]))[:k]
+            reserve += sorted(pick, key=lambda x: x.time)
+        if len(reserve) > n_single:      # 많으면 고르게 줄임
+            reserve = [reserve[round(j * (len(reserve) - 1) / max(1, n_single - 1))] for j in range(n_single)]
+    reserve = list(dict.fromkeys(reserve))
+    hp = sorted([x for x in hp if x not in reserve], key=lambda it: it.time)
+
+    seq, h_left, v_left, hv_left, vv_left = layout_blocks(hp, vp, pools["HV"], pools["VV"])
+    singles = sorted(reserve + h_left, key=lambda it: it.time)
+    rset = set(map(id, reserve))
+    singles = [dict(kind="single", item=s, time=s.time, reserve=id(s) in rset) for s in singles]
+    singles += [dict(kind="single_video", item=v, time=v.time) for v in hv_left + vv_left]
+    singles.sort(key=lambda s: s["time"])
+    # 한장샷 끼워 넣을 자리: ①같은 종류가 붙은 곳 ②SINGLE_EVERY 간격 ③맨 앞
+    slots = set()
+    for i in range(1, len(seq)):
+        if seq[i]["orient"] == seq[i - 1]["orient"]:
+            slots.add(i)
+    for i in range(SINGLE_EVERY, len(seq), SINGLE_EVERY):
+        slots.add(i)
+    if OPEN_WITH_SINGLE:
+        slots.add(0)
+    if not seq:
+        slots = {0}
+    order = sorted(slots, key=lambda i: (0 if i == 0 and OPEN_WITH_SINGLE else 1 if i < len(seq) and i > 0 and seq[i]["orient"] == seq[i - 1]["orient"] else 2, i))
+    chosen = {}
+    remaining = list(singles)
+    for i in order:
+        if not remaining:
+            break
+        ref = seq[i]["time"] if i < len(seq) else seq[-1]["time"] if seq else remaining[0]["time"]
+        near = {seq[j].get("group") for j in (i - 1, i) if 0 <= j < len(seq)} - {None}
+        # 점수 = 시간 차(초) − 같은 묶음 보너스(1시간) − 영상 보너스(10분): 같은 내용 > 영상 > 가까운 시간
+        best = min(remaining, key=lambda s: abs((s["time"] - ref).total_seconds())
+                   - (3600 if getattr(s["item"], "group", None) in near else 0)
+                   - (600 if s["kind"] == "single_video" else 0))
+        remaining.remove(best)
+        chosen[i] = best
+    must = {i for i in slots if (i == 0 and OPEN_WITH_SINGLE) or (0 < i < len(seq) and seq[i]["orient"] == seq[i - 1]["orient"])}
+    missing = len(must - set(chosen))          # 꼭 필요한 자리(맨 앞·같은 종류 사이)를 못 채운 수
+    final = []
+    for i in range(len(seq) + 1):
+        if i in chosen:
+            final.append(chosen[i])
+        if i < len(seq):
+            final.append(seq[i])
+    # 남은 한장샷: 영상(또는 extra_ok일 때 사진)만 연속샷 사이 빈자리 중 시간이 가장 가까운 곳에 추가.
+    # 사진은 되도록 한장샷을 늘리지 않고 '남음'으로 처리 → plan()이 확보 수를 줄여 연속샷에 돌려보냄
+    for s in remaining:
+        if s.get("reserve") and not extra_ok:
+            s["unused"] = True
+            continue
+        cands = [j for j in range(1, len(final)) if final[j - 1]["kind"] == "grid" and final[j]["kind"] == "grid"]
+        if final and final[-1]["kind"] == "grid":
+            cands.append(len(final))
+        if not cands:
+            s["unused"] = True
+            continue
+        pos = min(cands, key=lambda j: abs((final[min(j, len(final) - 1)]["time"] - s["time"]).total_seconds()))
+        final.insert(pos, s)
+    extra = sum(1 for s in remaining if s.get("unused") and s["kind"] == "single")
+    missing = (1 if OPEN_WITH_SINGLE and final and final[0]["kind"] == "grid" else 0) + sum(
+        1 for j in range(1, len(final)) if final[j]["kind"] == "grid" and final[j - 1]["kind"] == "grid"
+        and final[j]["orient"] == final[j - 1]["orient"])
+    unused = [s["item"] for s in remaining if s.get("unused")] + v_left
+    motions = ["zoom_in", "pan_lr", "zoom_out", "pan_rl"]
+    m = 0
+    for s in final:
+        if s["kind"] == "single":
+            s["motion"] = motions[m % 4]
+            m += 1
+    return final, unused, extra, missing
+
+
+# -------------------------- 전환 효과 --------------------------
+# 화면에 보이는 이름 → 내부 효과 코드. 프리미어 XML에는 프리미어 기본 전환 이름으로 들어가고(PREMIERE_FX),
+# 완성 MP4는 Previewer가 같은 모양을 직접 그림. 프리미어가 모르는 이름은 프리미어가 디졸브로 바꿔 넣음.
+TRANSITIONS = {
+    "디졸브 (기본)": "fade",
+    "검정으로 물들이기": "dip_black",
+    "흰색으로 물들이기": "dip_white",
+    "밀기": "push",
+    "슬라이드": "slide",
+    "와이프": "wipe",
+    "원형 열기 (아이리스)": "iris",
+    "확대 디졸브": "zoom",
+    "컷 (효과 없음)": "cut",
+}
+RANDOM_FX = "섞어서 (무작위)"
+PREMIERE_FX = {          # (name, effectid, category) — 프리미어 '효과' 패널의 기본 비디오 전환
+    "fade": ("Cross Dissolve", "Cross Dissolve", "Dissolve"),
+    "dip_black": ("Dip to Black", "Dip to Black", "Dissolve"),
+    "dip_white": ("Dip to White", "Dip to White", "Dissolve"),
+    "push": ("Push", "Push", "Slide"),
+    "slide": ("Slide", "Slide", "Slide"),
+    "wipe": ("Wipe", "Wipe", "Wipe"),
+    "iris": ("Iris Round", "Iris Round", "Iris"),
+    "zoom": ("Cross Zoom", "Cross Zoom", "Zoom"),
+}
+
+
+def assign_fx(clips):
+    """클립마다 등장(fx_in)·퇴장(fx_out) 효과를 정함. 무작위는 같은 구성이면 항상 같은 결과."""
+    import random
+    rnd = random.Random(7)
+    pool = [v for v in TRANSITIONS.values() if v != "cut"]
+
+    def pick(name):
+        return rnd.choice(pool) if name == RANDOM_FX else TRANSITIONS.get(name, "fade")
+    starts = {}
+    for c in clips:
+        if c["kind"] == "overlay":                 # 자막은 항상 페이드, 레터박스는 효과 없음
+            c["fx_in"] = c["fx_out"] = "fade"
+            continue
+        c["fx_in"] = pick(TRANS_IN if c["head"] == "black" else TRANS_CHANGE)
+        c["fx_out"] = pick(TRANS_IN) if c["tail"] == "black" else None
+        starts[(c["track"], c["start"])] = c
+    for c in clips:                                # 칸 안 교체: 나가는 사진은 들어오는 사진의 효과를 따름
+        if c.get("fx_out") is None:
+            nxt = starts.get((c["track"], c["end"]))
+            c["fx_out"] = nxt["fx_in"] if nxt and nxt["head"] == "cut" else "fade"
+    return clips
+
+
+def _smooth(p):
+    p = min(max(p, 0.0), 1.0)
+    return p * p * (3 - 2 * p)
+
+
+def _zoomed(src, scale):
+    """가운데 기준으로 scale배 확대한 같은 크기 이미지."""
+    h, w = src.shape[:2]
+    cw, ch = max(1, int(round(w / scale))), max(1, int(round(h / scale)))
+    x0, y0 = (w - cw) // 2, (h - ch) // 2
+    crop = src[y0:y0 + ch, x0:x0 + cw]
+    if cv2 is not None:
+        return cv2.resize(crop, (w, h), interpolation=cv2.INTER_LINEAR)
+    return np.asarray(Image.fromarray(crop.astype(np.uint8)).resize((w, h), Image.BILINEAR), np.float32)
+
+
+def apply_fx(region, src, fx, p, entering):
+    """region(캔버스의 칸 부분)에 src를 효과 fx로 그림. p: 0=안 보임 → 1=다 보임.
+    entering=True면 들어오는 중, False면 나가는 중 (p가 1→0으로 줄어듦)."""
+    h, w = region.shape[:2]
+    if fx == "cut" or p >= 1:
+        if fx == "cut" and p <= 0:
+            return
+        region[:] = src
+        return
+    if p <= 0:
+        return
+    if fx in ("dip_black", "dip_white"):
+        col = 0.0 if fx == "dip_black" else 255.0
+        if p < 0.5:
+            a = p * 2
+            region[:] = region * (1 - a) + col * a
+        else:
+            b = p * 2 - 1
+            region[:] = col * (1 - b) + src * b
+        return
+    if fx == "wipe":                       # 왼쪽 → 오른쪽으로 닦아 내듯
+        e = int(round(_smooth(p) * w))
+        if entering:
+            region[:, :e] = src[:, :e]
+        else:
+            region[:, w - e:] = src[:, w - e:]
+        return
+    if fx in ("push", "slide"):            # 오른쪽에서 들어와 왼쪽으로 나감
+        off = int(round((1 - _smooth(p)) * w))
+        if entering:
+            if off < w:
+                region[:, off:] = src[:, :w - off]
+        else:
+            if off < w:
+                region[:, :w - off] = src[:, off:]
+        return
+    if fx == "iris":                       # 가운데에서 원이 열림/닫힘
+        yy, xx = np.ogrid[:h, :w]
+        r = _smooth(p) * math.hypot(w, h) / 2
+        m = ((xx - w / 2) ** 2 + (yy - h / 2) ** 2) <= r * r
+        region[m] = src[m]
+        return
+    if fx == "zoom":                       # 살짝 크게 시작해 제자리로 + 디졸브
+        img = _zoomed(src, 1 + 0.25 * (1 - _smooth(p)))
+        region *= (1 - p)
+        region += img * p
+        return
+    region *= (1 - p)                      # fade (디졸브)
+    region += src * p
+
+
+# -------------------------- 타임라인 변환 --------------------------
+def slot_rects(orient):
+    if orient == "H":
+        cw, ch = (W - GAP) // 2, (H - GAP) // 2
+        rects = {q: (c * (cw + GAP), r * (ch + GAP), cw, ch) for q, (c, r) in QUAD_POS.items()}
+        return [(q, rects[q]) for q in GRID4_ORDER]
+    cw = (W - 2 * GAP) // 3
+    rects = {i: (i * (cw + GAP), 0, cw, H) for i in range(3)}
+    return [(i, rects[i]) for i in GRID3_ORDER]
+
+
+def timeline(shots, caption=None):
+    """샷 목록 → 클립 목록. track 1~4, start/end(프레임), head/tail: black|cut."""
+    clips, t, rows = [], 0, []
+    for no, s in enumerate(shots, 1):
+        if s["kind"] in ("single", "single_video"):
+            it = s["item"]
+            dur = STILL if s["kind"] == "single" else max(FADE * 2 + 1, min(SINGLE_VIDEO_MAX, it.frames))
+            clips.append(dict(track=1, start=t, end=t + dur, item=it, kind=s["kind"], head="black",
+                              tail="black", rect=(0, 0, W, H), motion=s.get("motion"), shot=no))
+            cap = caption if (CAPTION and caption and no == 1) else None
+            if LETTERBOX:          # 검은 여백: 페이드 없이 그대로 (원래 그 비율인 것처럼)
+                clips.append(dict(track=5, start=t, end=t + dur, item=it, kind="overlay", head="none",
+                                  tail="none", rect=(0, 0, W, H), shot=no, caption=None, name="레터박스"))
+            if cap:                # 자막은 사진과 같이 페이드
+                clips.append(dict(track=6, start=t, end=t + dur, item=it, kind="overlay", head="black",
+                                  tail="black", rect=(0, 0, W, H), shot=no, caption=cap, name=f"자막_{cap}"))
+            rows.append([no, "한장샷" if s["kind"] == "single" else "한장샷(영상)", tc(t), "전체",
+                         it.name, s.get("motion") or ""])
+            s["start"], s["end"] = t, t + dur
+            t += dur
+            continue
+        order = slot_rects(s["orient"])
+        n, k = s["n"], s["k"]
+        photos = list(s["photos"])
+        label = "가로4장" if s["orient"] == "H" else "세로3장"
+        vids, vslots = s["videos"], s["vslots"]
+        track_of = {sid: r + 1 for r, (sid, _) in enumerate(order)}
+        rect_of = dict(order)
+
+        def slot_name(sid):
+            return f"{sid}사분면" if s["orient"] == "H" else ["왼쪽", "가운데", "오른쪽"][sid]
+        photo_slots = [sid for sid, _ in order if sid not in vslots]
+        m, nv = len(photo_slots), len(vids)
+        # 등장: 영상1 → 영상2 → 사진 칸들, 모두 FADE 간격으로 순서대로
+        # 퇴장: VIDEO_EXIT="first"면 같은 순서(영상 먼저), "last"면 사진 다 나간 뒤 영상1 → 영상2
+        photo_end_last = t + k * STILL + (nv + m - 1) * FADE
+        for i, (v, sid) in enumerate(zip(vids, vslots)):
+            st = t + i * FADE
+            en = t + k * STILL + i * FADE if VIDEO_EXIT == "first" else photo_end_last + (i + 1) * FADE
+            clips.append(dict(track=track_of[sid], start=st, end=en, item=v, kind="slot_video",
+                              head="black", tail="black", rect=rect_of[sid], shot=no))
+            rows.append([no, f"{label} 연속x{k}", tc(st), slot_name(sid), v.name,
+                         f"영상 고정({i + 1}번째 등장)"])
+        cells = grid_cells(s)
+        n_added = nv
+        for p, sid in enumerate(photo_slots):
+            base = t + (nv + p) * FADE
+            bounds = [base + j * STILL for j in range(k + 1)]
+            # 칸의 사진 목록(빈 자리는 앞 사진을 늘려서 채움)
+            runs = []
+            for j, it in enumerate(cells.get(sid, [])[:k]):
+                if it is None:
+                    if runs:
+                        runs[-1][2] = j + 1
+                    continue
+                runs.append([it, j, j + 1])
+            if runs:
+                runs[0][1] = 0
+                runs[-1][2] = k
+            for r, (it, j0, j1) in enumerate(runs):
+                st, en = bounds[j0], bounds[j1]
+                clips.append(dict(track=track_of[sid], start=st, end=en, item=it, kind="slot",
+                                  head="black" if r == 0 else "cut",
+                                  tail="black" if r == len(runs) - 1 else "cut", rect=rect_of[sid], shot=no))
+                n_added += 1
+                rows.append([no, f"{label} 연속x{k} ({j0 + 1}/{k})", tc(st), slot_name(sid), it.name,
+                             f"묶음{it.group}" if it.group else ""])
+        sec_end = max([c["end"] for c in clips[-n_added:]] + [t + 1]) if n_added else t + 1
+        s["start"], s["end"] = t, sec_end
+        t = sec_end
+    rows.sort(key=lambda r: (r[0], r[2]))
+    assign_fx(clips)
+    return clips, t, rows
+
+
+def grid_cells(s):
+    """연속샷의 사진 칸 구성 {칸번호: [k개 사진(빈 자리는 None)]}. 편집 화면에서 바꾼 값(cells)이 있으면 그걸 씀."""
+    if s.get("cells") is not None:
+        return {int(sid): list(v) for sid, v in s["cells"].items()}
+    order = [sid for sid, _ in slot_rects(s["orient"]) if sid not in s["vslots"]]
+    m, k = len(order), s["k"]
+    out = {}
+    for p, sid in enumerate(order):
+        items = list(s["photos"][p::m][:k])
+        out[sid] = items + [None] * (k - len(items))
+    return out
+
+
+def tc(f):
+    fr = int(f) % TIMEBASE
+    s = int(f) // TIMEBASE
+    return f"{s // 3600:02d}:{s // 60 % 60:02d}:{s % 60:02d}:{fr:02d}"
+
+
+# ---------------------------- 소스 이미지 준비 ----------------------------
+def open_rgb(p):
+    with Image.open(p) as im:
+        return ImageOps.exif_transpose(im).convert("RGB")
+
+
+def smart_crop(im, tw, th, faces):
+    w, h = im.size
+    ta = tw / th
+    cw, ch = (h * ta, h) if w / h > ta else (w, w / ta)
+    if faces:
+        tot = sum(f[2] * f[3] for f in faces)
+        fx = sum(f[0] * f[2] * f[3] for f in faces) / tot
+        fy = sum(f[1] * f[2] * f[3] for f in faces) / tot
+        cx, cy = fx * w, fy * h + ch * 0.12       # 얼굴이 화면 위쪽 1/3 쯤 오도록
+    else:
+        cx, cy = w / 2, h * 0.47
+    cx = min(max(cx, cw / 2), w - cw / 2)
+    cy = min(max(cy, ch / 2), h - ch / 2)
+    box = (cx - cw / 2, cy - ch / 2, cx + cw / 2, cy + ch / 2)
+    return im.resize((int(tw), int(th)), Image.LANCZOS, box=box)
+
+
+def prepare_assets(clips, outdir):
+    """분할 칸 사진은 칸 크기로 잘라 전체화면 투명 PNG로, 한장샷은 16:9 고해상도 JPG로 저장.
+    → 프리미어에서 위치를 따로 잡을 필요 없음 (영상 칸만 크기/위치 값 사용)."""
+    rd = outdir / "소스"
+    rd.mkdir(parents=True, exist_ok=True)
+    overlays = {}
+    for i, c in enumerate(clips, 1):
+        it = c["item"]
+        if c["kind"] == "slot":
+            x, y, w, h = c["rect"]
+            crop = smart_crop(open_rgb(it.path), w, h, it.a.get("faces"))
+            canvas = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+            canvas.paste(crop, (x, y))
+            c["asset"] = rd / f"{c['shot']:03d}_{c['track']}_{it.path.stem}.png"
+            canvas.save(c["asset"], optimize=False, compress_level=3)
+            c["preview_crop"] = crop
+            c["asset_wh"] = (W, H)
+        elif c["kind"] == "overlay":
+            key = c["caption"] or ""
+            if key not in overlays:
+                img = make_overlay(c["caption"])
+                safe = "".join(ch if ch.isalnum() or ch in " _-·" else "_" for ch in key)[:40]
+                f = rd / (f"자막_{safe}.png" if key else "레터박스.png")
+                img.save(f)
+                overlays[key] = (f, img)
+            c["asset"], c["preview_overlay"] = overlays[key]
+            c["asset_wh"] = (W, H)
+        elif c["kind"] == "single":
+            sw, sh = int(W * SINGLE_RENDER), int(H * SINGLE_RENDER)
+            img = smart_crop(open_rgb(it.path), sw, sh, it.a.get("faces"))
+            c["asset"] = rd / f"{c['shot']:03d}_한장_{it.path.stem}.jpg"
+            img.save(c["asset"], quality=93)
+            c["preview_img"] = img
+            c["asset_wh"] = (sw, sh)
+        else:
+            c["asset"] = it.path.resolve()
+            c["asset_wh"] = (it.a["w"], it.a["h"])
+        if i % 20 == 0:
+            log(f"  소스 준비 {i}/{len(clips)}")
+
+
+def letterbox_h():
+    """위·아래 검은 여백 각각의 높이(px)."""
+    if not LETTERBOX:
+        return 0
+    return max(0, int(round((H - W / LETTERBOX) / 2)))
+
+
+def make_overlay(caption):
+    """단독샷 위에 얹는 전체화면 투명 PNG: caption이 없으면 위아래 검은 여백, 있으면 자막 글자만."""
+    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    bh = letterbox_h()
+    if bh and not caption:
+        d.rectangle([0, 0, W, bh - 1], fill=(0, 0, 0, 255))
+        d.rectangle([0, H - bh, W, H], fill=(0, 0, 0, 255))
+    if caption:
+        draw_caption(img, caption, bh)
+    return img
+
+
+_FONTS = None
+
+
+def _glyph(ft, ch):
+    im = Image.new("L", (48, 48))
+    ImageDraw.Draw(im).text((2, 0), ch, font=ft, fill=255)
+    return im.tobytes()
+
+
+def list_fonts():
+    """이 컴퓨터에 설치된 한글 글꼴 [(보이는 이름, 파일 경로)]. 처음 한 번만 찾아서 기억."""
+    global _FONTS
+    if _FONTS is not None:
+        return _FONTS
+    import os
+    dirs = []
+    if sys.platform == "win32":
+        dirs += [Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts",
+                 Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft/Windows/Fonts"]
+    elif sys.platform == "darwin":
+        dirs += [Path("/System/Library/Fonts"), Path("/Library/Fonts"), Path.home() / "Library/Fonts"]
+    else:
+        dirs += [Path("/usr/share/fonts"), Path.home() / ".fonts", Path.home() / ".local/share/fonts"]
+    seen, out = set(), []
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        for f in sorted(d.rglob("*")):
+            if f.suffix.lower() not in (".ttf", ".otf", ".ttc"):
+                continue
+            try:
+                ft = ImageFont.truetype(str(f), 40)
+                if _glyph(ft, "가") == _glyph(ft, "힣"):      # 한글 글자가 없는 글꼴 (둘 다 빈 네모로 나옴)
+                    continue
+                fam, style = ft.getname()
+            except Exception:
+                continue
+            name = fam if style in ("Regular", "Normal", "보통") else f"{fam} {style}"
+            if name in seen:
+                continue
+            seen.add(name)
+            out.append((name, str(f)))
+    out.sort(key=lambda x: x[0].lower())
+    _FONTS = out
+    return out
+
+
+def caption_font(size):
+    if CAPTION_FONT:
+        try:
+            return ImageFont.truetype(CAPTION_FONT, size)
+        except OSError:
+            pass
+    return font(size, bold=True)
+
+
+def _hex_rgb(c):
+    c = (c or "#ffffff").lstrip("#")
+    try:
+        return tuple(int(c[i:i + 2], 16) for i in (0, 2, 4))
+    except ValueError:
+        return (255, 255, 255)
+
+
+def caption_box(text, bh=None, scale=1.0):
+    """자막이 놓일 자리 (x, y, 글자폭, 글자높이, 글꼴, bbox 위쪽 보정) — 1080p 기준 좌표 × scale."""
+    if bh is None:
+        bh = letterbox_h()
+    f = caption_font(max(6, int(round(CAPTION_SIZE * scale))))
+    sp = CAPTION_SPACING * scale
+    ws = [f.getlength(ch) for ch in text]
+    tw = sum(ws) + sp * max(0, len(text) - 1)
+    _, y0, _, y1 = f.getbbox(text or " ")
+    th = y1 - y0
+    w, h = W * scale, H * scale
+    bhs = bh * scale
+    margin = int(w * 0.045)
+    top = CAPTION_POS.startswith("상단")
+    band = bhs if bhs >= th + 20 * scale else int(h * 0.14)      # 여백이 없거나 좁으면 화면 안쪽에
+    y = (band - th) / 2 if top else h - band + (band - th) / 2
+    x = margin if "왼" in CAPTION_POS else (w - tw) / 2 if "중앙" in CAPTION_POS else w - margin - tw
+    return x + CAPTION_DX * scale, y + CAPTION_DY * scale, tw, th, f, y0, ws, sp
+
+
+def draw_caption(img, text, bh=None, scale=1.0):
+    """img(RGBA 또는 RGB)에 자막을 그림. 자간·크기·위치·색·그림자 설정 반영."""
+    d = ImageDraw.Draw(img)
+    x, y, tw, th, f, y0, ws, sp = caption_box(text, bh, scale)
+    bhs = (letterbox_h() if bh is None else bh) * scale
+    stroke = max(1, int(round(3 * scale))) if not (bhs >= th + 20 * scale) else 0   # 사진 위에 올라가면 테두리
+    rgb = _hex_rgb(CAPTION_COLOR)
+    fill = rgb + (255,) if img.mode == "RGBA" else rgb
+    black = (0, 0, 0, 255) if img.mode == "RGBA" else (0, 0, 0)
+    if CAPTION_SHADOW:
+        off = max(1, int(round(4 * scale)))
+        shadow = (0, 0, 0, 170) if img.mode == "RGBA" else (0, 0, 0)
+        cx = x
+        for ch, w in zip(text, ws):
+            d.text((cx + off, y - y0 + off), ch, font=f, fill=shadow)
+            cx += w + sp
+    cx = x
+    for ch, w in zip(text, ws):
+        d.text((cx, y - y0), ch, font=f, fill=fill, stroke_width=stroke, stroke_fill=black)
+        cx += w + sp
+
+
+def ken_burns(c, local):
+    """한장샷 움직임: (줌배율, 가로이동, 세로이동) — 이동은 화면 폭/높이 대비 비율."""
+    d = max(1, c["end"] - c["start"])
+    u = min(max(local / d, 0), 1)
+    m = c.get("motion")
+    pan = (KB_ZOOM - 1) / 2 * 0.75
+    if m == "zoom_in":
+        return 1 + (KB_ZOOM - 1) * u, 0, 0
+    if m == "zoom_out":
+        return KB_ZOOM - (KB_ZOOM - 1) * u, 0, 0
+    if m == "pan_lr":
+        return KB_ZOOM, -pan + 2 * pan * u, 0
+    if m == "pan_rl":
+        return KB_ZOOM, pan - 2 * pan * u, 0
+    return 1, 0, 0
+
+
+# ---------------------------- Premiere XML ----------------------------
+def rate_xml():
+    return f"<rate><timebase>{TIMEBASE}</timebase><ntsc>{'TRUE' if NTSC else 'FALSE'}</ntsc></rate>"
+
+
+def path_url(p):
+    s = Path(p).resolve().as_posix()
+    if not s.startswith("/"):
+        s = "/" + s
+    return "file://localhost" + quote(s)
+
+
+def motion_xml(scale_kf, center_kf):
+    def param(pid, name, kfs, is_point):
+        def val(v):
+            return f"<value><horiz>{v[0]:.5f}</horiz><vert>{v[1]:.5f}</vert></value>" if is_point else f"<value>{v:.3f}</value>"
+        if len(kfs) == 1:
+            body = val(kfs[0][1])
+        else:
+            body = "".join(f"<keyframe><when>{w}</when>{val(v)}</keyframe>" for w, v in kfs)
+        rng = "" if is_point else "<valuemin>0</valuemin><valuemax>1000</valuemax>"
+        return f"<parameter><parameterid>{pid}</parameterid><name>{name}</name>{rng}{body}</parameter>"
+    return ("<filter><effect><name>Basic Motion</name><effectid>basic</effectid>"
+            "<effectcategory>motion</effectcategory><effecttype>motion</effecttype><mediatype>video</mediatype>"
+            + param("scale", "Scale", scale_kf, False) + param("center", "Center", center_kf, True)
+            + "</effect></filter>")
+
+
+def crop_xml(l, r, t, b):
+    ps = "".join(f"<parameter><parameterid>{k}</parameterid><name>{k.title()}</name><valuemin>0</valuemin>"
+                 f"<valuemax>100</valuemax><value>{v:.3f}</value></parameter>"
+                 for k, v in (("left", l), ("right", r), ("top", t), ("bottom", b)))
+    return ("<filter><effect><name>Crop</name><effectid>crop</effectid><effectcategory>motion</effectcategory>"
+            f"<effecttype>motion</effecttype><mediatype>video</mediatype>{ps}</effect></filter>")
+
+
+def transition_xml(start, end, align, fx="fade"):
+    pr = PREMIERE_FX.get(fx)
+    if not pr:                       # 컷: 전환 없음
+        return ""
+    name, eid, cat = pr
+    return (f"<transitionitem><start>{start}</start><end>{end}</end><alignment>{align}</alignment>{rate_xml()}"
+            f"<effect><name>{name}</name><effectid>{eid}</effectid>"
+            f"<effectcategory>{cat}</effectcategory><effecttype>transition</effecttype>"
+            "<mediatype>video</mediatype><wipecode>0</wipecode><wipeaccuracy>100</wipeaccuracy>"
+            "<startratio>0</startratio><endratio>1</endratio><reverse>FALSE</reverse></effect></transitionitem>")
+
+
+def write_xml(clips, total, name, path):
+    files_done = set()
+    tracks = {}
+    for c in clips:
+        tracks.setdefault(c["track"], []).append(c)
+    half = FADE // 2
+    out_tracks = []
+    cid = 0
+    for tr in sorted(tracks):
+        items = []
+        for c in sorted(tracks[tr], key=lambda c: c["start"]):
+            cid += 1
+            dur = c["end"] - c["start"]
+            fid = f"file-{abs(hash(str(c['asset']))) % 10**9}"
+            aw, ah = c["asset_wh"]
+            is_vid = c["kind"] in ("slot_video", "single_video")
+            media_dur = c["item"].frames if is_vid else 100000
+            handle = 0 if c["kind"] == "single" or is_vid else 30   # 스틸 클립은 디졸브용 여유분
+            if fid in files_done:
+                file_xml = f'<file id="{fid}"/>'
+            else:
+                files_done.add(fid)
+                file_xml = (f'<file id="{fid}"><name>{escape(Path(c["asset"]).name)}</name>'
+                            f'<pathurl>{escape(path_url(c["asset"]))}</pathurl>{rate_xml()}'
+                            f'<duration>{media_dur}</duration><media><video><samplecharacteristics>'
+                            f'<width>{aw}</width><height>{ah}</height></samplecharacteristics></video></media></file>')
+            # 모션
+            if c["kind"] in ("slot", "overlay"):
+                fx = motion_xml([(0, 100)], [(0, (0, 0))])
+            elif c["kind"] == "single":
+                base = 100 * W / aw
+                sk, ck = [], []
+                for w in (0, dur):
+                    z, ox, oy = ken_burns(c, w)
+                    sk.append((w, base * z))
+                    ck.append((w, (ox, oy)))
+                if sk[0][1] == sk[1][1]:
+                    sk = sk[:1]
+                if ck[0][1] == ck[1][1]:
+                    ck = ck[:1]
+                fx = motion_xml(sk, ck)
+            else:
+                x, y, sw, sh = c["rect"]
+                sc = max(sw / aw, sh / ah)
+                fx = motion_xml([(0, sc * 100)], [(0, ((x + sw / 2 - W / 2) / W, (y + sh / 2 - H / 2) / H))])
+                # 칸 밖으로 넘치는 부분 자르기 (화면 밖은 자를 필요 없음)
+                ox = max(0, (aw * sc - sw) / 2) / (aw * sc) * 100
+                oy = max(0, (ah * sc - sh) / 2) / (ah * sc) * 100
+                if (ox > 0.01 and sw < W) or (oy > 0.01 and sh < H):
+                    fx += crop_xml(ox if sw < W else 0, ox if sw < W else 0, oy if sh < H else 0, oy if sh < H else 0)
+            fx_in = c.get("fx_in", "fade")
+            if c["head"] == "black":
+                items.append((c["start"], transition_xml(c["start"], c["start"] + FADE, "start-black", fx_in)))
+            elif c["head"] == "cut":
+                items.append((c["start"] - half, transition_xml(c["start"] - half, c["start"] - half + FADE, "center", fx_in)))
+            items.append((c["start"] + 0.1, (
+                f'<clipitem id="clipitem-{cid}"><name>{escape(c.get("name") or c["item"].name)}</name><enabled>TRUE</enabled>'
+                f'<duration>{media_dur}</duration>{rate_xml()}<start>{c["start"]}</start><end>{c["end"]}</end>'
+                f'<in>{handle}</in><out>{handle + dur}</out>{file_xml}{fx}'
+                f'<labels><label2>{"Iris" if c["kind"].startswith("single") else "Mango"}</label2></labels></clipitem>')))
+            if c["tail"] == "black":
+                items.append((c["end"] - FADE + 0.2, transition_xml(c["end"] - FADE, c["end"], "end-black",
+                                                                     c.get("fx_out", "fade"))))
+        items.sort(key=lambda x: x[0])
+        out_tracks.append("<track>" + "".join(x[1] for x in items) + "<enabled>TRUE</enabled><locked>FALSE</locked></track>")
+    xml = ('<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE xmeml>\n<xmeml version="4">'
+           f'<sequence id="sequence-1"><name>{escape(name)}</name><duration>{total}</duration>{rate_xml()}'
+           f'<media><video><format><samplecharacteristics>{rate_xml()}<width>{W}</width><height>{H}</height>'
+           '<anamorphic>FALSE</anamorphic><pixelaspectratio>square</pixelaspectratio>'
+           '<fielddominance>none</fielddominance></samplecharacteristics></format>'
+           + "".join(out_tracks) + "</video><audio></audio></media></sequence></xmeml>")
+    Path(path).write_text(xml, encoding="utf-8")
+
+
+# ---------------------------- 미리보기 렌더 ----------------------------
+def fps_str():
+    return f"{TIMEBASE * 1000}/1001" if NTSC else str(TIMEBASE)
+
+
+class VideoReader:
+    def __init__(self, path, w, h):
+        self.path, self.w, self.h = path, w, h
+        self.proc, self.pos, self.last = None, 0, np.zeros((h, w, 3), np.uint8)
+
+    def _open(self, start):
+        if self.proc:
+            self.proc.kill()
+        vf = f"scale={self.w}:{self.h}:force_original_aspect_ratio=increase,crop={self.w}:{self.h}"
+        self.proc = subprocess.Popen([ffmpeg_exe(), "-v", "error", "-ss", f"{start / FPS:.3f}", "-i", str(self.path),
+                                      "-vf", vf, "-r", fps_str(), "-an", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                                     stdout=subprocess.PIPE, **NO_WINDOW)
+        self.pos = start
+
+    def get(self, i):
+        if self.proc is None or i < self.pos or i > self.pos + 30:
+            self._open(i)
+        while self.pos <= i:
+            buf = self.proc.stdout.read(self.w * self.h * 3)
+            if len(buf) < self.w * self.h * 3:
+                return self.last
+            self.last = np.frombuffer(buf, np.uint8).reshape(self.h, self.w, 3)
+            self.pos += 1
+        return self.last
+
+    def close(self):
+        if self.proc:
+            self.proc.kill()
+
+
+class Previewer:
+    def __init__(self, clips, width=None):
+        self.s = (width or PREVIEW_W) / W
+        self.pw, self.ph = int(round(W * self.s)), int(round(H * self.s))
+        self.clips = sorted(clips, key=lambda c: (c["track"], c["start"]))
+        self.cache, self.readers = {}, {}
+        half = FADE // 2
+        for c in self.clips:
+            c["vis0"] = c["start"] - (half if c["head"] == "cut" else 0)
+            c["vis1"] = c["end"] + (FADE - half if c["tail"] == "cut" else 0)
+
+    def rect(self, c):
+        x, y, w, h = c["rect"]
+        x0, y0 = int(round(x * self.s)), int(round(y * self.s))
+        return x0, y0, max(1, int(round((x + w) * self.s)) - x0), max(1, int(round((y + h) * self.s)) - y0)
+
+    def alpha(self, c, t):
+        a = 1.0
+        if c["head"] == "black":
+            a = min(a, (t - c["start"] + 1) / FADE)
+        elif c["head"] == "cut":
+            a = min(a, (t - c["vis0"] + 1) / FADE)
+        if c["tail"] == "black":
+            a = min(a, (c["end"] - t) / FADE)
+        return max(0.0, min(1.0, a))
+
+    def content(self, c, t):
+        x, y, w, h = self.rect(c)
+        key = id(c)
+        local = max(0, t - c["start"])
+        if c["kind"] == "slot":
+            if key not in self.cache:
+                self.cache[key] = np.asarray(c["preview_crop"].resize((w, h), Image.BILINEAR), np.float32)
+            return self.cache[key]
+        if c["kind"] == "overlay":
+            okey = ("ov", c["caption"])
+            if okey not in self.cache:
+                self.cache[okey] = np.asarray(c["preview_overlay"].resize((w, h), Image.BILINEAR), np.float32)
+            return self.cache[okey]
+        if c["kind"] == "single":
+            img = c["preview_img"]
+            z, ox, oy = ken_burns(c, local)
+            iw, ih = img.size
+            cw, ch = iw / z, ih / z
+            cx, cy = iw / 2 - ox * iw / z, ih / 2 - oy * ih / z
+            box = (cx - cw / 2, cy - ch / 2, cx + cw / 2, cy + ch / 2)
+            return np.asarray(img.resize((w, h), Image.BILINEAR, box=box), np.float32)
+        if key not in self.readers:
+            self.readers[key] = VideoReader(c["item"].path, w, h)
+        return self.readers[key].get(min(local, max(0, c["item"].frames - 1))).astype(np.float32)
+
+    def phase(self, c, t):
+        """(효과, 진행도 0~1, 들어오는 중?) — 전환 중이 아니면 (None, 1, True)."""
+        half = FADE // 2
+        if c["head"] == "black" and t < c["start"] + FADE:
+            return c.get("fx_in", "fade"), (t - c["start"] + 1) / FADE, True
+        if c["head"] == "cut" and t < c["vis0"] + FADE:
+            if c.get("fx_in") == "cut":                    # 컷: 정확히 시작 프레임에서 바뀜
+                return "cut", (1.0 if t >= c["start"] else 0.0), True
+            return c.get("fx_in", "fade"), (t - c["vis0"] + 1) / FADE, True
+        if c["tail"] == "black" and t >= c["end"] - FADE:
+            return c.get("fx_out", "fade"), (c["end"] - t) / FADE, False
+        if c["tail"] == "cut" and t >= c["end"] - half and c.get("fx_out") == "push":
+            return "push", 1 - (t - (c["end"] - half) + 1) / FADE, False   # 밀기: 나가는 사진도 밀려남
+        return None, 1.0, True
+
+    def frame(self, t):
+        canvas = np.zeros((self.ph, self.pw, 3), np.float32)
+        for c in self.clips:
+            if not (c["vis0"] <= t < c["vis1"]):
+                continue
+            x, y, w, h = self.rect(c)
+            if c["kind"] == "overlay":
+                a = self.alpha(c, t)
+                if a <= 0:
+                    continue
+                img = self.content(c, t)
+                region = canvas[y:y + h, x:x + w]
+                src = img[:region.shape[0], :region.shape[1]]
+                al = src[..., 3:4] / 255.0 * a
+                region[:] = region * (1 - al) + src[..., :3] * al
+                continue
+            fx, p, entering = self.phase(c, t)
+            if fx is not None and p <= 0 and fx != "cut":
+                continue
+            img = self.content(c, t)
+            region = canvas[y:y + h, x:x + w]
+            src = img[:region.shape[0], :region.shape[1]]
+            if fx is None:
+                region[:] = src
+            else:
+                apply_fx(region, src, fx, max(0.0, min(1.0, p)), entering)
+        return canvas.clip(0, 255).astype(np.uint8)
+
+    def close(self):
+        for r in self.readers.values():
+            r.close()
+
+
+def write_video(clips, total, path, width=None, crf=23, preset="veryfast", label="미리보기"):
+    pv = Previewer(clips, width)
+    proc = subprocess.Popen([ffmpeg_exe(), "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                             "-s", f"{pv.pw}x{pv.ph}", "-r", fps_str(), "-i", "-", "-c:v", "libx264",
+                             "-preset", preset, "-crf", str(crf), "-pix_fmt", "yuv420p",
+                             "-movflags", "+faststart", str(path)],
+                            stdin=subprocess.PIPE, **NO_WINDOW)
+    for t in range(total):
+        proc.stdin.write(pv.frame(t).tobytes())
+        if t % (TIMEBASE * 20) == 0:
+            log(f"  {label} {tc(t)} / {tc(total)}")
+    proc.stdin.close()
+    proc.wait()
+    pv.close()
+    if proc.returncode != 0:
+        raise RuntimeError(f"{label} 영상 만들기 실패 ({Path(path).name})")
+
+
+def write_preview(clips, total, path):
+    write_video(clips, total, path)
+
+
+def write_final(clips, total, path):
+    write_video(clips, total, path, width=W, crf=FINAL_CRF, preset="fast", label="최종 영상")
+
+
+def concat_videos(parts, path):
+    """같은 설정으로 만든 MP4들을 다시 인코딩 없이 이어 붙임."""
+    lst = Path(path).with_suffix(".txt")
+    lst.write_text("".join("file '" + Path(p).resolve().as_posix().replace("'", "'\\''") + "'\n" for p in parts),
+                   encoding="utf-8")
+    r = subprocess.run([ffmpeg_exe(), "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(lst),
+                        "-c", "copy", "-movflags", "+faststart", str(path)], **NO_WINDOW)
+    lst.unlink(missing_ok=True)
+    if r.returncode != 0:
+        raise RuntimeError("전체 영상 이어 붙이기 실패")
+
+
+def font(size, bold=False):
+    bolds = ["C:/Windows/Fonts/malgunbd.ttf", "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf",
+             "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"] if bold else []
+    for f in bolds + ["C:/Windows/Fonts/malgun.ttf", "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+              "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+              "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"]:
+        try:
+            return ImageFont.truetype(f, size)
+        except OSError:
+            continue
+    return ImageFont.load_default()
+
+
+def write_storyboard(shots, clips, path):
+    pv = Previewer(clips)
+    frames = []
+    for no, s in enumerate(shots, 1):
+        if s["kind"] != "grid":
+            frames.append((s["start"] + (s["end"] - s["start"]) // 2,
+                           f"#{no} 한장샷 {'영상' if s['kind'] == 'single_video' else s.get('motion', '')}"))
+            continue
+        lab = "가로4장" if s["orient"] == "H" else "세로3장"
+        for j in range(s["k"]):
+            t = s["start"] + (s["n"] + 1) * FADE + j * STILL
+            nv = len(s["videos"])
+            frames.append((t, f"#{no} {lab} {j + 1}/{s['k']}" + (f" +영상{nv}" if nv else "")))
+    tw, th, cols, lh = 320, 180, 6, 26
+    rows = math.ceil(len(frames) / cols)
+    sheet = Image.new("RGB", (cols * (tw + 10) + 10, rows * (th + lh + 10) + 10), (24, 24, 28))
+    d = ImageDraw.Draw(sheet)
+    f = font(16)
+    for i, (t, label) in enumerate(frames):
+        im = Image.fromarray(pv.frame(t)).resize((tw, th), Image.BILINEAR)
+        x, y = 10 + (i % cols) * (tw + 10), 10 + (i // cols) * (th + lh + 10)
+        sheet.paste(im, (x, y))
+        d.text((x, y + th + 4), f"{label}  {tc(t)}", fill=(230, 230, 230), font=f)
+    sheet.save(path, quality=88)
+    pv.close()
+
+
+# ------------------------------- 구성 저장/불러오기 (편집 화면용) -------------------------------
+PLAN_FILE = "_구성.json"
+
+
+def _rel(folder, it):
+    return it.path.relative_to(folder).as_posix()
+
+
+def item_index(folder):
+    """폴더 안 자료: 상대경로 → Item"""
+    folder = Path(folder)
+    idx = {}
+    for k, items in gather(folder).items():
+        for it in items:
+            idx[_rel(folder, it)] = it
+    return idx
+
+
+def save_plan(folder, shots, unused, edited=False):
+    folder = Path(folder)
+    out = []
+    for s in shots:
+        d = dict(kind=s["kind"], time=s["time"].isoformat() if s.get("time") else None)
+        if s["kind"] == "grid":
+            d.update(orient=s["orient"], n=s["n"], k=s["k"], vslots=list(s["vslots"]),
+                     videos=[_rel(folder, v) for v in s["videos"]], group=s.get("group"),
+                     cells={str(sid): [_rel(folder, x) if x is not None else None for x in v]
+                            for sid, v in grid_cells(s).items()})
+        else:
+            d.update(item=_rel(folder, s["item"]), motion=s.get("motion"))
+        out.append(d)
+    data = dict(version=1, edited=bool(edited), shots=out, unused=[_rel(folder, x) for x in unused])
+    (folder / PLAN_FILE).write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def load_plan(folder):
+    """저장된 구성을 불러옴. 그 뒤 사라진 파일은 빼고, 새로 생긴 파일은 '안 쓴 자료'에 넣음. 없으면 None."""
+    folder = Path(folder)
+    f = folder / PLAN_FILE
+    if not f.exists():
+        return None
+    try:
+        data = json.loads(f.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    idx = item_index(folder)
+    used = set()
+    shots = []
+
+    def get(rel):
+        it = idx.get(rel) if rel else None
+        if it is not None:
+            used.add(rel)
+        return it
+    for d in data.get("shots", []):
+        t = dt.datetime.fromisoformat(d["time"]) if d.get("time") else None
+        if d["kind"] == "grid":
+            vids, vslots, cells = [], [], {}
+            for rel, sid in zip(d.get("videos", []), d.get("vslots", [])):
+                v = get(rel)
+                if v is not None:
+                    vids.append(v)
+                    vslots.append(sid)
+                else:
+                    cells[sid] = [None] * d["k"]
+            for sid, v in d.get("cells", {}).items():
+                cells[int(sid)] = [get(x) for x in v]
+            if not vids and not any(x for v in cells.values() for x in v):
+                continue
+            photos = [x for v in cells.values() for x in v if x is not None]
+            shots.append(dict(kind="grid", orient=d["orient"], n=d["n"], k=d["k"], videos=vids, vslots=vslots,
+                              cells=cells, photos=photos, group=d.get("group"),
+                              time=t or (photos[0].time if photos else vids[0].time)))
+        else:
+            it = get(d.get("item"))
+            if it is None:
+                continue
+            shots.append(dict(kind=d["kind"], item=it, motion=d.get("motion"), time=t or it.time))
+    unused = [idx[r] for r in data.get("unused", []) if r in idx and r not in used]
+    used |= {_rel(folder, x) for x in unused}
+    unused += sorted((it for r, it in idx.items() if r not in used), key=lambda it: it.time)
+    return shots, unused, bool(data.get("edited"))
+
+
+def cmd_plan(folder):
+    """자동 구성만 해서 _구성.json으로 저장 (편집 화면에서 고치기 전 단계)."""
+    folder = Path(folder)
+    shots, unused = plan(folder)
+    if shots:
+        save_plan(folder, shots, unused)
+    return shots, unused
+
+
+def cmd_plan_all(root, keep_edited=True):
+    """모든 폴더 자동 구성. keep_edited면 편집 화면에서 고쳐 저장한 폴더는 그대로 둠."""
+    out = []
+    for f in subfolders(root):
+        loaded = load_plan(f) if keep_edited else None
+        if loaded and loaded[0] and loaded[2]:
+            log(f"[3] {f.name}: 편집한 구성 유지")
+            out.append(f)
+            continue
+        log(f"[3] 자동 구성: {f.name}")
+        shots, unused = cmd_plan(f)
+        if shots:
+            out.append(f)
+    return out
+
+
+# ------------------------------- build -------------------------------
+def cmd_build(folder, preview=False, final=False, use_saved=False):
+    folder = Path(folder)
+    loaded = load_plan(folder) if use_saved else None
+    # use_saved=True: 저장된 구성 사용 / "edited": 편집 화면에서 고친 구성만 사용 / False: 항상 새로 자동 구성
+    if loaded and loaded[0] and (use_saved is True or loaded[2]):
+        shots, unused, _ = loaded
+        log(f"  {folder.name}: 저장된(편집한) 구성 사용")
+    else:
+        shots, unused = plan(folder)
+        if shots:
+            save_plan(folder, shots, unused)
+    if not shots:
+        log(f"  {folder.name}: 구성할 자료가 없습니다 (sort 먼저 실행했는지 확인)")
+        return
+    clips, total, rows = timeline(shots, caption=CAPTION_TEXTS.get(folder.name) or folder.name)
+    if CAPTION and shots[0]["kind"] == "grid":
+        log("  ※ 첫 샷이 단독샷이 아니라 세션 자막을 넣지 못했어요 (가로_전체 사진이 없음)")
+    out = folder / "_편집"
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir()
+    prepare_assets(clips, out)
+    name = folder.name
+    write_xml(clips, total, name, out / f"{name}_시퀀스.xml")
+    with open(out / f"{name}_순서표.csv", "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        w.writerow(["샷번호", "샷 종류", "타임코드", "자리", "파일", "메모"])
+        w.writerows(rows)
+        for it in unused:
+            w.writerow(["-", "미사용", "", "", it.name, "자리 부족(직접 배치)"])
+    write_storyboard(shots, clips, out / f"{name}_스토리보드.jpg")
+    if preview:
+        write_preview(clips, total, out / f"{name}_미리보기.mp4")
+    final_path = None
+    if final:
+        final_path = out / f"{name}_완성.mp4"
+        write_final(clips, total, final_path)
+    kinds = " → ".join(("한" if s["kind"] != "grid" else ("가" if s["orient"] == "H" else "세") + str(s["k"])) for s in shots)
+    log(f"  {name}: {len(shots)}개 샷, 길이 {tc(total)}, 미사용 {len(unused)}개")
+    log(f"  흐름: {kinds}   (한=한장샷, 가3=가로 연속x3, 세3=세로 연속x3)")
+    for c in clips:                       # 메모리 정리 (전체 합치기엔 위치·파일 정보만 필요)
+        c.pop("preview_crop", None)
+        c.pop("preview_img", None)
+        c.pop("preview_overlay", None)
+    return dict(name=name, clips=clips, total=total, final=final_path)
+
+
+def write_combined(root, results, final=False):
+    """일차별 결과를 하나로 이어서 _전체 폴더에 전체_시퀀스.xml (+ 전체_완성.mp4)."""
+    out = Path(root) / "_전체"
+    out.mkdir(exist_ok=True)
+    allc, t = [], 0
+    for r in results:
+        for c in r["clips"]:
+            c2 = dict(c)
+            c2["start"], c2["end"] = c["start"] + t, c["end"] + t
+            allc.append(c2)
+        t += r["total"]
+    write_xml(allc, t, "전체", out / "전체_시퀀스.xml")
+    with open(out / "전체_구성.csv", "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        w.writerow(["순서", "폴더", "시작 타임코드", "길이"])
+        acc = 0
+        for i, r in enumerate(results, 1):
+            w.writerow([i, r["name"], tc(acc), tc(r["total"])])
+            acc += r["total"]
+    log(f"  전체 시퀀스: {len(results)}개 폴더, 길이 {tc(t)} → _전체/전체_시퀀스.xml")
+    if final and all(r["final"] for r in results):
+        concat_videos([r["final"] for r in results], out / "전체_완성.mp4")
+        log("  전체 완성 영상: _전체/전체_완성.mp4")
+
+
+def cmd_build_all(root, preview=False, final=False, use_saved=False):
+    root = Path(root)
+    folders = subfolders(root)
+    results = []
+    for f in folders:
+        log(f"[3] 샷 구성: {f.name}")
+        r = cmd_build(f, preview, final, use_saved)
+        if r:
+            results.append(r)
+    if len(results) >= 2 or (results and folders[0] != root):
+        write_combined(root, results, final)
+    return results
+
+
+def subfolders(root):
+    root = Path(root)
+    if any((root / d).is_dir() for d in DIRS.values()) or any(is_media(p) for p in root.iterdir()):
+        return [root]
+    return sorted([p for p in root.iterdir() if p.is_dir() and not p.name.startswith(("_", "."))], key=natural_key)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="교회 행사 영상 자동 정리·구성 (시범판)")
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    a = sp.add_parser("organize", help="받은 자료를 카테고리 폴더로 정리")
+    a.add_argument("src"); a.add_argument("out")
+    a.add_argument("--by", choices=["date", "folder"], default="date",
+                   help="date=촬영 날짜별 N일차, folder=받은 하위폴더 이름(행사/주제) 그대로")
+    b = sp.add_parser("sort", help="중복·흐림 제외 + 가로/세로/근접/전체 분류")
+    b.add_argument("folder")
+    c = sp.add_parser("build", help="샷 구성 → XML/순서표/스토리보드")
+    c.add_argument("folder"); c.add_argument("--preview", action="store_true")
+    c.add_argument("--final", action="store_true", help="1080p 완성 MP4도 만들기")
+    c.add_argument("--use-saved", action="store_true", help="저장된(편집 화면에서 고친) _구성.json 사용")
+    d = sp.add_parser("all", help="organize→sort→build 한 번에")
+    d.add_argument("src"); d.add_argument("out")
+    d.add_argument("--by", choices=["date", "folder"], default="date")
+    d.add_argument("--preview", action="store_true")
+    d.add_argument("--final", action="store_true")
+    for x in (c, d):
+        x.add_argument("--no-pair", action="store_true", help="가로 연속샷에 영상 2개 배치 안 함")
+    args = ap.parse_args()
+    if getattr(args, "no_pair", False):
+        apply_settings(video_pair=False)
+
+    if args.cmd == "organize":
+        log("[1] 카테고리별 정리"); cmd_organize(args.src, args.out, args.by)
+    elif args.cmd == "sort":
+        for f in subfolders(args.folder):
+            log(f"[2] 선별·분류: {f.name}"); cmd_sort(f)
+    elif args.cmd == "build":
+        cmd_build_all(args.folder, args.preview, args.final, args.use_saved)
+    else:
+        log("[1] 카테고리별 정리")
+        for f in cmd_organize(args.src, args.out, args.by):
+            log(f"[2] 선별·분류: {f.name}"); cmd_sort(f)
+        cmd_build_all(args.out, args.preview, args.final)
+
+
+if __name__ == "__main__":
+    main()

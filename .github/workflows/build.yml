@@ -1,0 +1,61 @@
+name: 실행 파일 빌드
+# - main에 올리면: 빌드만 해서 Actions의 Artifacts에 올림 (테스트용)
+# - v2.1.0 같은 태그를 올리면: 빌드 + GitHub 릴리스 생성 → 사용자 앱이 자동 업데이트로 받아 감
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 버전 번호 넣기 (태그일 때)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          sed -i.bak "s/^VERSION = .*/VERSION = \"$V\"/" version.py && rm -f version.py.bak
+          cat version.py
+      - run: pip install -r requirements.txt pyinstaller
+      - name: Windows 빌드
+        if: runner.os == 'Windows'
+        run: pyinstaller --onefile --noconfirm --windowed --name VideoAuto_Jun --add-data "haarcascade_frontalface_default.xml:." --add-data "haarcascade_eye.xml:." --add-data "clip_vision.onnx:." --add-data "clip_prompts.json:." --add-data "face_detect_yunet.onnx:." --add-data "face_recog_sface.onnx:." --collect-binaries onnxruntime --collect-binaries imageio_ffmpeg --collect-data customtkinter --add-data "fonts:fonts" gui.py
+      - name: Mac 빌드
+        if: runner.os == 'macOS'
+        run: |
+          pyinstaller --noconfirm --windowed --name VideoAuto_Jun --add-data "haarcascade_frontalface_default.xml:." --add-data "haarcascade_eye.xml:." --add-data "clip_vision.onnx:." --add-data "clip_prompts.json:." --add-data "face_detect_yunet.onnx:." --add-data "face_recog_sface.onnx:." --collect-binaries onnxruntime --collect-binaries imageio_ffmpeg --collect-data customtkinter --add-data "fonts:fonts" gui.py
+          cd dist && ditto -c -k --keepParent VideoAuto_Jun.app VideoAuto_Jun-mac.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VideoAuto_Jun-${{ runner.os }}
+          path: |
+            dist/VideoAuto_Jun.exe
+            dist/VideoAuto_Jun-mac.zip
+          if-no-files-found: error
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            out/VideoAuto_Jun.exe
+            out/VideoAuto_Jun-mac.zip
+          body_path: RELEASE_NOTES.md
