@@ -63,9 +63,8 @@
 
 ### 방법 A — GitHub가 자동으로 둘 다 만들어 줌 (추천, 자동 업데이트 배포)
 - `main`에 올리면 Actions가 빌드만 해서 **Artifacts**에 올려요 (테스트용).
-- 새 버전 배포: `RELEASE_NOTES.md`에 바뀐 내용을 적고 `v2.1.0` 같은 **태그**를 올리면,
-  Actions가 윈도우·맥 실행 파일을 만들어 **릴리스**로 올리고 → 모든 사용자 앱이 다음 실행 때 업데이트 알림을 받아요.
-  (버전 번호는 태그에서 자동으로 `version.py`에 들어가요)
+- 새 버전 배포: `version.py`의 `VERSION` 숫자를 올리고(예: 2.0.0 → 2.1.0) `RELEASE_NOTES.md`에 바뀐 내용을 적어 `main`에 올리면,
+  Actions가 윈도우·맥 실행 파일을 만들어 **릴리스 v2.1.0**으로 올리고 → 모든 사용자 앱이 다음 실행 때 업데이트 알림을 받아요.
 
 ### 방법 B — 직접 빌드
 - **맥**: python.org에서 Python 3.12 설치 → `build_mac.command` 더블클릭 → `dist/ChurchVideoAuto.app`
