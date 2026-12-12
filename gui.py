@@ -15,6 +15,7 @@ from editor import EditorWindow
 
 APP_NAME = "VideoAuto"
 SETTINGS = Path.home() / ".videoauto_jun.json"
+ERROR_FILE = Path.home() / "VideoAuto_오류.txt"
 OLD_SETTINGS = Path.home() / ".church_auto_edit.json"       # 예전 버전 설정 이어받기
 LABEL_FORMATS = {
     "1일차, 2일차 …": "{n}일차",
@@ -79,6 +80,17 @@ class App(ctk.CTk):
         self._build()
         self.after(100, self._poll)
         self.after(1500, lambda: self.check_update(quiet=True))
+
+    def report_callback_exception(self, exc, val, tb):
+        """화면(버튼·편집 창 등)에서 난 오류를 그냥 묻히지 않게: 작업 기록 + 오류 파일 + 알림."""
+        err = "".join(traceback.format_exception(exc, val, tb))
+        self._save_error(err)
+        try:
+            self._log(err)
+            messagebox.showerror(APP_NAME, f"오류가 났어요:\n{val}\n\n오류 내용을 내 폴더의 '{ERROR_FILE.name}'에 저장했어요.\n"
+                                           "이 파일을 보내 주시면 고칠 수 있어요.")
+        except Exception:
+            pass
 
     # ---------------- 값 ----------------
     def _vars(self):
@@ -395,7 +407,33 @@ class App(ctk.CTk):
             c = self._collect()
             if c:
                 self._run(self._job_build, c)
-        EditorWindow(self, self.cfg["out"], folders, on_build=build)
+        try:
+            ed = EditorWindow(self, self.cfg["out"], folders, on_build=build)
+        except Exception as e:
+            err = traceback.format_exc()
+            self._log(err)
+            self._save_error(err)
+            if not self.log_shown:
+                self._toggle_log()
+            self.status.configure(text="구성 편집 화면을 여는 중에 오류가 났어요.", text_color=T.RED)
+            return messagebox.showerror(APP_NAME, f"구성 편집 화면을 열지 못했어요:\n{e}\n\n"
+                                        f"오류 내용을 '{ERROR_FILE.name}' 파일로 저장했어요 (내 폴더).")
+        # 윈도우에서 새 창이 메인 창 뒤에 숨는 문제 → 앞으로 꺼내기
+        def front():
+            try:
+                ed.deiconify(); ed.lift(); ed.focus_force()
+                ed.attributes("-topmost", True)
+                ed.after(400, lambda: ed.attributes("-topmost", False))
+            except tk.TclError:
+                pass
+        for ms in (50, 300, 800):
+            self.after(ms, front)
+
+    def _save_error(self, text):
+        try:
+            ERROR_FILE.write_text(text, encoding="utf-8")
+        except Exception:
+            pass
 
     def open_caption(self):
         sample, text = None, "1일차"
@@ -477,6 +515,8 @@ class App(ctk.CTk):
             core.cmd_sort(f)
         if c["mode"] == "review":
             return "review"
+        if c["open_editor"]:
+            return self._job_plan(c)
         self._job_build(c)
         return "done"
 
@@ -512,6 +552,20 @@ class App(ctk.CTk):
 
     def _poll(self):
         try:
+            if self._poll_once() == "quit":
+                return
+        except Exception:
+            err = traceback.format_exc()
+            self._save_error(err)
+            try:
+                self._log(err)
+                messagebox.showerror(APP_NAME, f"오류가 났어요. 오류 내용을 '{ERROR_FILE.name}'에 저장했어요.")
+            except Exception:
+                pass
+        self.after(100, self._poll)
+
+    def _poll_once(self):
+        try:
             while True:
                 kind, val = self.q.get_nowait()
                 if kind == "log":
@@ -524,7 +578,7 @@ class App(ctk.CTk):
                     self.pb.set(val)
                 elif kind == "quit":
                     self.destroy()
-                    return
+                    return "quit"
                 elif kind == "end":
                     self._stop_pb()
                     self._buttons("normal")
@@ -554,7 +608,6 @@ class App(ctk.CTk):
                     messagebox.showerror(APP_NAME, f"오류가 났어요:\n{val}")
         except queue.Empty:
             pass
-        self.after(100, self._poll)
 
     def _status(self, msg):
         self.q.put(("status", msg))

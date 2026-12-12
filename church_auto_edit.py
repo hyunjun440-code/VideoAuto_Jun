@@ -1161,8 +1161,10 @@ def assign_fx(clips):
         if c["kind"] == "overlay":                 # 자막은 항상 페이드, 레터박스는 효과 없음
             c["fx_in"] = c["fx_out"] = "fade"
             continue
-        c["fx_in"] = pick(TRANS_IN if c["head"] == "black" else TRANS_CHANGE)
-        c["fx_out"] = pick(TRANS_IN) if c["tail"] == "black" else None
+        sfx = c.get("sfx") or {}                    # 편집 화면에서 샷마다 정한 효과 (없으면 전체 설정)
+        t_in, t_out, t_ch = sfx.get("in") or TRANS_IN, sfx.get("out") or TRANS_IN, sfx.get("change") or TRANS_CHANGE
+        c["fx_in"] = pick(t_in if c["head"] == "black" else t_ch)
+        c["fx_out"] = pick(t_out) if c["tail"] == "black" else None
         starts[(c["track"], c["start"])] = c
     for c in clips:                                # 칸 안 교체: 나가는 사진은 들어오는 사진의 효과를 따름
         if c.get("fx_out") is None:
@@ -1327,8 +1329,50 @@ def timeline(shots, caption=None):
         s["start"], s["end"] = t, sec_end
         t = sec_end
     rows.sort(key=lambda r: (r[0], r[2]))
+    sfx = {no: dict(sh.get("fx") or {}) for no, sh in enumerate(shots, 1)}
+    for c in clips:
+        c["sfx"] = sfx.get(c["shot"])
     assign_fx(clips)
     return clips, t, rows
+
+
+def shot_frames(s):
+    """샷 길이(프레임) — 편집 화면 타임라인용."""
+    if s["kind"] == "single":
+        return STILL
+    if s["kind"] == "single_video":
+        return max(FADE * 2 + 1, min(SINGLE_VIDEO_MAX, s["item"].frames))
+    nv = len(s["vslots"])
+    return s["k"] * STILL + (s["n"] - 1) * FADE + (nv * FADE if VIDEO_EXIT == "last" else 0)
+
+
+def prepare_preview(clips, scale=0.5):
+    """편집 화면 '샷 미리보기'용: 파일을 만들지 않고 Previewer가 쓸 그림만 작게 준비."""
+    def small(path):
+        with Image.open(path) as im:
+            im.draft("RGB", (int(W * scale) * 2, int(H * scale) * 2))
+            im = ImageOps.exif_transpose(im).convert("RGB")
+            im.thumbnail((int(W * scale) * 2, int(W * scale) * 2))
+            return im
+    for c in clips:
+        it = c["item"]
+        if c["kind"] == "slot":
+            x, y, w, h = c["rect"]
+            c["preview_crop"] = smart_crop(small(it.path), max(2, int(w * scale)), max(2, int(h * scale)), it.a.get("faces"))
+        elif c["kind"] == "overlay":
+            c["preview_overlay"] = make_overlay(c["caption"])
+        elif c["kind"] == "single":
+            im = small(it.path)
+            sw, sh = int(W * scale * SINGLE_RENDER), int(H * scale * SINGLE_RENDER)
+            c["preview_img"] = fit_blur(im, sw, sh) if im.width < im.height else smart_crop(im, sw, sh, it.a.get("faces"))
+        elif c["kind"] == "blurbg":
+            fr = video_frame(it.path) or Image.new("RGB", (W, H), (20, 20, 20))
+            c["preview_img"] = blur_bg(fr, int(W * scale), int(H * scale))
+    bgs = {(c["shot"], c["start"]): c for c in clips if c["kind"] == "blurbg"}
+    for c in clips:
+        if c.get("fit") and (c["shot"], c["start"]) in bgs:
+            c["bg_img"] = bgs[(c["shot"], c["start"])]["preview_img"]
+    return clips
 
 
 def grid_cells(s):
@@ -2040,7 +2084,8 @@ def save_plan(folder, shots, unused, edited=False):
     folder = Path(folder)
     out = []
     for s in shots:
-        d = dict(kind=s["kind"], time=s["time"].isoformat() if s.get("time") else None)
+        d = dict(kind=s["kind"], time=s["time"].isoformat() if s.get("time") else None,
+                 fx={k: v for k, v in (s.get("fx") or {}).items() if v})
         if s["kind"] == "grid":
             d.update(orient=s["orient"], n=s["n"], k=s["k"], vslots=list(s["vslots"]),
                      videos=[_rel(folder, v) for v in s["videos"]], group=s.get("group"),
@@ -2089,14 +2134,14 @@ def load_plan(folder):
                 continue
             photos = [x for v in cells.values() for x in v if x is not None]
             shots.append(dict(kind="grid", orient=d["orient"], n=d["n"], k=d["k"], videos=vids, vslots=vslots,
-                              cells=cells, photos=photos, group=d.get("group"),
+                              cells=cells, photos=photos, group=d.get("group"), fx=d.get("fx") or {},
                               time=t or (photos[0].time if photos else vids[0].time)))
         else:
             it = get(d.get("item"))
             if it is None:
                 continue
             shots.append(dict(kind=d["kind"], item=it, motion=d.get("motion"), time=t or it.time,
-                              breather=bool(d.get("breather"))))
+                              breather=bool(d.get("breather")), fx=d.get("fx") or {}))
     unused = [idx[r] for r in data.get("unused", []) if r in idx and r not in used]
     used |= {_rel(folder, x) for x in unused}
     unused += sorted((it for r, it in idx.items() if r not in used), key=lambda it: it.time)
