@@ -1256,8 +1256,15 @@ def timeline(shots, caption=None):
         if s["kind"] in ("single", "single_video"):
             it = s["item"]
             dur = STILL if s["kind"] == "single" else max(FADE * 2 + 1, min(SINGLE_VIDEO_MAX, it.frames))
-            clips.append(dict(track=1, start=t, end=t + dur, item=it, kind=s["kind"], head="black",
-                              tail="black", rect=(0, 0, W, H), motion=s.get("motion"), shot=no))
+            if s["kind"] == "single_video" and it.a["h"] > it.a["w"]:
+                # 세로 영상 한장샷: 화면을 억지로 채우지 않고, 흐린 배경 위에 영상 전체가 보이게
+                clips.append(dict(track=1, start=t, end=t + dur, item=it, kind="blurbg", head="black",
+                                  tail="black", rect=(0, 0, W, H), shot=no, name=f"배경_{it.name}"))
+                clips.append(dict(track=2, start=t, end=t + dur, item=it, kind="single_video", head="black",
+                                  tail="black", rect=(0, 0, W, H), motion=None, shot=no, fit=True))
+            else:
+                clips.append(dict(track=1, start=t, end=t + dur, item=it, kind=s["kind"], head="black",
+                                  tail="black", rect=(0, 0, W, H), motion=s.get("motion"), shot=no))
             cap = caption if (CAPTION and caption and no == 1) else None
             if LETTERBOX:          # 검은 여백: 페이드 없이 그대로 (원래 그 비율인 것처럼)
                 clips.append(dict(track=5, start=t, end=t + dur, item=it, kind="overlay", head="none",
@@ -1366,11 +1373,37 @@ def smart_crop(im, tw, th, faces):
     return im.resize((int(tw), int(th)), Image.LANCZOS, box=box)
 
 
-def fit_blur(im, tw, th):
-    """세로 사진을 가로 화면에: 같은 사진을 크게 흐리게 깔고 그 위에 사진 전체를 가운데."""
+def blur_bg(im, tw, th):
+    """같은 그림을 화면 가득 크게, 흐리고 어둡게 (세로 사진·영상 뒤에 까는 배경)."""
     from PIL import ImageFilter, ImageEnhance
     bg = ImageOps.fit(im, (tw // 4, th // 4), Image.BILINEAR).filter(ImageFilter.GaussianBlur(12))
-    bg = ImageEnhance.Brightness(bg).enhance(0.6).resize((tw, th), Image.BILINEAR)
+    return ImageEnhance.Brightness(bg).enhance(0.6).resize((tw, th), Image.BILINEAR)
+
+
+def video_frame(path, sec=1.0):
+    """영상에서 한 장면을 그림으로 (회전 정보 반영)."""
+    import io
+    try:
+        r = subprocess.run([ffmpeg_exe(), "-v", "error", "-ss", f"{sec}", "-i", str(path), "-frames:v", "1",
+                            "-f", "image2pipe", "-vcodec", "png", "-"], capture_output=True, timeout=30, **NO_WINDOW)
+        if not r.stdout:
+            r = subprocess.run([ffmpeg_exe(), "-v", "error", "-i", str(path), "-frames:v", "1",
+                                "-f", "image2pipe", "-vcodec", "png", "-"], capture_output=True, timeout=30, **NO_WINDOW)
+        return Image.open(io.BytesIO(r.stdout)).convert("RGB")
+    except Exception:
+        return None
+
+
+def fit_box(aw, ah):
+    """세로 영상을 넣을 크기: 위아래 검은 여백 안쪽에 영상 전체가 들어가게."""
+    bh = letterbox_h()
+    sc = min(W / aw, (H - 2 * bh) / ah)
+    return sc, int(round(aw * sc)) // 2 * 2, int(round(ah * sc)) // 2 * 2
+
+
+def fit_blur(im, tw, th):
+    """세로 사진을 가로 화면에: 같은 사진을 크게 흐리게 깔고 그 위에 사진 전체를 가운데."""
+    bg = blur_bg(im, tw, th)
     fg = im.copy()
     fg.thumbnail((tw, th), Image.LANCZOS)
     bg.paste(fg, ((tw - fg.width) // 2, (th - fg.height) // 2))
@@ -1404,6 +1437,13 @@ def prepare_assets(clips, outdir):
                 overlays[key] = (f, img)
             c["asset"], c["preview_overlay"] = overlays[key]
             c["asset_wh"] = (W, H)
+        elif c["kind"] == "blurbg":
+            frame = video_frame(it.path) or Image.new("RGB", (W, H), (20, 20, 20))
+            img = blur_bg(frame, W, H)
+            c["asset"] = rd / f"{c['shot']:03d}_배경_{it.path.stem}.jpg"
+            img.save(c["asset"], quality=90)
+            c["preview_img"] = img
+            c["asset_wh"] = (W, H)
         elif c["kind"] == "single":
             sw, sh = int(W * SINGLE_RENDER), int(H * SINGLE_RENDER)
             src_img = open_rgb(it.path)
@@ -1420,6 +1460,10 @@ def prepare_assets(clips, outdir):
             c["asset_wh"] = (it.a["w"], it.a["h"])
         if i % 20 == 0:
             log(f"  소스 준비 {i}/{len(clips)}")
+    bgs = {(c["shot"], c["start"]): c for c in clips if c["kind"] == "blurbg"}
+    for c in clips:
+        if c.get("fit") and (c["shot"], c["start"]) in bgs:
+            c["bg_img"] = bgs[(c["shot"], c["start"])]["preview_img"]
 
 
 def letterbox_h():
@@ -1640,8 +1684,11 @@ def write_xml(clips, total, name, path):
                             f'<duration>{media_dur}</duration><media><video><samplecharacteristics>'
                             f'<width>{aw}</width><height>{ah}</height></samplecharacteristics></video></media></file>')
             # 모션
-            if c["kind"] in ("slot", "overlay"):
+            if c["kind"] in ("slot", "overlay", "blurbg"):
                 fx = motion_xml([(0, 100)], [(0, (0, 0))])
+            elif c.get("fit"):
+                sc, _, _ = fit_box(aw, ah)
+                fx = motion_xml([(0, sc * 100)], [(0, (0, 0))])
             elif c["kind"] == "single":
                 base = 100 * W / aw
                 sk, ck = [], []
@@ -1761,6 +1808,24 @@ class Previewer:
             if okey not in self.cache:
                 self.cache[okey] = np.asarray(c["preview_overlay"].resize((w, h), Image.BILINEAR), np.float32)
             return self.cache[okey]
+        if c["kind"] == "blurbg":
+            if key not in self.cache:
+                self.cache[key] = np.asarray(c["preview_img"].resize((w, h), Image.BILINEAR), np.float32)
+            return self.cache[key]
+        if c.get("fit"):                     # 세로 영상: 흐린 배경 위 가운데에 영상 전체
+            if key not in self.cache:
+                sc, fw, fh = fit_box(c["item"].a["w"], c["item"].a["h"])
+                fw, fh = max(2, int(fw * self.s)) // 2 * 2, max(2, int(fh * self.s)) // 2 * 2
+                bg = c.get("bg_img")
+                base = np.asarray(bg.resize((w, h), Image.BILINEAR), np.float32) if bg is not None else np.zeros((h, w, 3), np.float32)
+                self.cache[key] = (base, fw, fh)
+                self.readers[key] = VideoReader(c["item"].path, fw, fh)
+            base, fw, fh = self.cache[key]
+            fr = self.readers[key].get(min(local, max(0, c["item"].frames - 1))).astype(np.float32)
+            out = base.copy()
+            x0, y0 = (w - fw) // 2, (h - fh) // 2
+            out[y0:y0 + fh, x0:x0 + fw] = fr[:h - y0, :w - x0]
+            return out
         if c["kind"] == "single":
             img = c["preview_img"]
             z, ox, oy = ken_burns(c, local)
@@ -2112,6 +2177,7 @@ def cmd_build(folder, preview=False, final=False, use_saved=False, breathers=Non
         c.pop("preview_crop", None)
         c.pop("preview_img", None)
         c.pop("preview_overlay", None)
+        c.pop("bg_img", None)
     return dict(name=name, clips=clips, total=total, final=final_path)
 
 
