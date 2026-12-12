@@ -63,6 +63,11 @@ CAPTION_COLOR = "#ffffff"   # 자막 색
 CAPTION_SHADOW = False      # 자막 그림자
 CAPTION_TEXTS = {}          # 폴더별 자막 글자 바꾸기 {"1일차": "첫째 날 · 여는 예배"} (없으면 폴더 이름)
 # 전환 효과 (TRANSITIONS 표의 이름). 등장·퇴장 = 칸/한장샷이 나타나고 사라질 때, 교체 = 연속샷 칸 안에서 사진이 바뀔 때
+# '폴더 이름 그대로' 방식에서 하위 폴더에 안 들어 있는(받은 자료 폴더 바로 아래) 파일 처리
+#   "breather" = 카테고리 상관없이 모든 영상 중간중간에 환기·전환용 한장샷으로 한 번씩
+#   "date"     = 촬영 날짜가 같은 폴더로 넣기 (예전 방식)
+LOOSE_MODE = "breather"
+BREATHER = "_환기용"
 TRANS_IN = "디졸브 (기본)"
 TRANS_CHANGE = "디졸브 (기본)"
 GRID3_ORDER = [0, 1, 2]     # 세로3장 등장 순서 (왼→오)
@@ -158,13 +163,15 @@ def clip_embed(im):
 def apply_settings(fade=None, still_sec=None, section_shots=None, single_every=None, fps=None,
                    video_quadrant=None, video_pair=None, video_exit=None, letterbox=None,
                    caption=None, caption_pos=None, ai_filter=None, ai_level=None, caption_style=None,
-                   trans_in=None, trans_change=None):
+                   trans_in=None, trans_change=None, loose_mode=None):
     """GUI에서 바꾼 설정 반영. fps: '29.97' | '30' | '24' | '25' | '59.94' | '60'
     caption_style: dict(font, size, spacing, dx, dy, color, shadow, texts)"""
     global FADE, STILL, SECTION_SHOTS, SINGLE_EVERY, TIMEBASE, NTSC, FPS, VIDEO_QUADRANT, VIDEO_PAIR
     global VIDEO_EXIT, LETTERBOX, CAPTION, CAPTION_POS, AI_FILTER, AI_UNRELATED
     global CAPTION_FONT, CAPTION_SIZE, CAPTION_SPACING, CAPTION_DX, CAPTION_DY, CAPTION_COLOR, CAPTION_SHADOW
-    global CAPTION_TEXTS, TRANS_IN, TRANS_CHANGE
+    global CAPTION_TEXTS, TRANS_IN, TRANS_CHANGE, LOOSE_MODE
+    if loose_mode in ("breather", "date"):
+        LOOSE_MODE = loose_mode
     if caption_style:
         cs = caption_style
         CAPTION_FONT = cs.get("font", CAPTION_FONT) or ""
@@ -514,6 +521,12 @@ def cmd_organize(src, out, by="date", label_fmt="{n}일차"):
                 rows.append((p, rel[0], ""))
             else:
                 loose.append(p)
+        if loose and rows and LOOSE_MODE == "breather":
+            # 폴더 밖 파일 → 환기용: 카테고리 상관없이 모든 영상 중간중간에 한 번씩 들어감
+            for p in loose:
+                rows.append((p, BREATHER, ""))
+            log(f"  폴더 밖 파일 {len(loose)}개 → {BREATHER} (모든 영상 중간에 환기·전환용으로)")
+            loose = []
         if loose:
             # 폴더 밖에 흩어진 파일 → 촬영 날짜가 같은 폴더로 (같은 날 폴더가 여럿이면 시각이 가장 가까운 폴더)
             def when_of(p):
@@ -1252,8 +1265,8 @@ def timeline(shots, caption=None):
             if cap:                # 자막은 사진과 같이 페이드
                 clips.append(dict(track=6, start=t, end=t + dur, item=it, kind="overlay", head="black",
                                   tail="black", rect=(0, 0, W, H), shot=no, caption=cap, name=f"자막_{cap}"))
-            rows.append([no, "한장샷" if s["kind"] == "single" else "한장샷(영상)", tc(t), "전체",
-                         it.name, s.get("motion") or ""])
+            rows.append([no, ("한장샷" if s["kind"] == "single" else "한장샷(영상)") + (" 환기용" if s.get("breather") else ""),
+                         tc(t), "전체", it.name, s.get("motion") or ""])
             s["start"], s["end"] = t, t + dur
             t += dur
             continue
@@ -1353,6 +1366,17 @@ def smart_crop(im, tw, th, faces):
     return im.resize((int(tw), int(th)), Image.LANCZOS, box=box)
 
 
+def fit_blur(im, tw, th):
+    """세로 사진을 가로 화면에: 같은 사진을 크게 흐리게 깔고 그 위에 사진 전체를 가운데."""
+    from PIL import ImageFilter, ImageEnhance
+    bg = ImageOps.fit(im, (tw // 4, th // 4), Image.BILINEAR).filter(ImageFilter.GaussianBlur(12))
+    bg = ImageEnhance.Brightness(bg).enhance(0.6).resize((tw, th), Image.BILINEAR)
+    fg = im.copy()
+    fg.thumbnail((tw, th), Image.LANCZOS)
+    bg.paste(fg, ((tw - fg.width) // 2, (th - fg.height) // 2))
+    return bg
+
+
 def prepare_assets(clips, outdir):
     """분할 칸 사진은 칸 크기로 잘라 전체화면 투명 PNG로, 한장샷은 16:9 고해상도 JPG로 저장.
     → 프리미어에서 위치를 따로 잡을 필요 없음 (영상 칸만 크기/위치 값 사용)."""
@@ -1382,7 +1406,11 @@ def prepare_assets(clips, outdir):
             c["asset_wh"] = (W, H)
         elif c["kind"] == "single":
             sw, sh = int(W * SINGLE_RENDER), int(H * SINGLE_RENDER)
-            img = smart_crop(open_rgb(it.path), sw, sh, it.a.get("faces"))
+            src_img = open_rgb(it.path)
+            if src_img.width < src_img.height:      # 세로 사진(환기용 등) → 흐린 배경 위에 사진 전체
+                img = fit_blur(src_img, sw, sh)
+            else:
+                img = smart_crop(src_img, sw, sh, it.a.get("faces"))
             c["asset"] = rd / f"{c['shot']:03d}_한장_{it.path.stem}.jpg"
             img.save(c["asset"], quality=93)
             c["preview_img"] = img
@@ -1850,7 +1878,8 @@ def write_storyboard(shots, clips, path):
     for no, s in enumerate(shots, 1):
         if s["kind"] != "grid":
             frames.append((s["start"] + (s["end"] - s["start"]) // 2,
-                           f"#{no} 한장샷 {'영상' if s['kind'] == 'single_video' else s.get('motion', '')}"))
+                           f"#{no} 한장샷 {'영상' if s['kind'] == 'single_video' else s.get('motion', '')}"
+                           + (" 환기" if s.get("breather") else "")))
             continue
         lab = "가로4장" if s["orient"] == "H" else "세로3장"
         for j in range(s["k"]):
@@ -1876,17 +1905,70 @@ PLAN_FILE = "_구성.json"
 
 
 def _rel(folder, it):
-    return it.path.relative_to(folder).as_posix()
+    import os
+    return Path(os.path.relpath(it.path, folder)).as_posix()
 
 
 def item_index(folder):
-    """폴더 안 자료: 상대경로 → Item"""
+    """폴더 안 자료(+ 함께 쓰는 환기용 자료): 상대경로 → Item"""
     folder = Path(folder)
     idx = {}
     for k, items in gather(folder).items():
         for it in items:
             idx[_rel(folder, it)] = it
+    for it in breather_items(folder.parent):
+        idx[_rel(folder, it)] = it
     return idx
+
+
+# ------------------------------- 환기용 (폴더 밖 파일) -------------------------------
+def breather_items(root):
+    """결과 폴더의 _환기용 자료 전부 (사진·영상, 시간순)."""
+    d = Path(root) / BREATHER
+    if not d.is_dir():
+        return []
+    items = [it for v in gather(d).values() for it in v]
+    return sorted(items, key=lambda it: it.time)
+
+
+def breather_shares(root, folders):
+    """환기용 자료를 영상(폴더)마다 고르게 나눔 — 시간순으로 돌아가며 하나씩 (각 자료는 한 번만)."""
+    items = breather_items(root)
+    folders = [Path(f) for f in folders if Path(f).name != BREATHER]
+    shares = {f: [] for f in folders}
+    if folders:
+        for i, it in enumerate(items):
+            shares[folders[i % len(folders)]].append(it)
+    return shares
+
+
+def insert_breathers(final, items):
+    """완성된 샷 목록 사이사이에 환기용 한장샷을 고르게 끼워 넣음 (맨 앞·맨 뒤·연달아는 피함)."""
+    if not items or not final:
+        return final
+    m, n = len(items), len(final)
+    motions = ["zoom_in", "pan_lr", "zoom_out", "pan_rl"]
+    gaps = list(range(1, n)) or [n]          # gap g = final[g] 바로 앞
+
+    def lonely(g):                           # 앞뒤가 연속샷이면 좋은 자리 (한장샷끼리 붙지 않게)
+        return (g - 1 < 0 or final[g - 1]["kind"] == "grid") and (g >= n or final[g]["kind"] == "grid")
+    taken = {}
+    for j in range(m):
+        target = (j + 1) * n / (m + 1)
+        free = [g for g in gaps if g not in taken]
+        if not free:
+            free = gaps
+        g = min(free, key=lambda g: (0 if lonely(g) else 1, abs(g - target)) if len(taken) < len(gaps) else abs(g - target))
+        taken.setdefault(g, []).append(j)
+    out = []
+    for i in range(n + 1):
+        for j in taken.get(i, []):
+            it = items[j]
+            out.append(dict(kind="single_video" if it.is_video else "single", item=it, time=it.time,
+                            motion=motions[j % 4], breather=True))
+        if i < n:
+            out.append(final[i])
+    return out
 
 
 def save_plan(folder, shots, unused, edited=False):
@@ -1900,7 +1982,7 @@ def save_plan(folder, shots, unused, edited=False):
                      cells={str(sid): [_rel(folder, x) if x is not None else None for x in v]
                             for sid, v in grid_cells(s).items()})
         else:
-            d.update(item=_rel(folder, s["item"]), motion=s.get("motion"))
+            d.update(item=_rel(folder, s["item"]), motion=s.get("motion"), breather=bool(s.get("breather")))
         out.append(d)
     data = dict(version=1, edited=bool(edited), shots=out, unused=[_rel(folder, x) for x in unused])
     (folder / PLAN_FILE).write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -1948,17 +2030,19 @@ def load_plan(folder):
             it = get(d.get("item"))
             if it is None:
                 continue
-            shots.append(dict(kind=d["kind"], item=it, motion=d.get("motion"), time=t or it.time))
+            shots.append(dict(kind=d["kind"], item=it, motion=d.get("motion"), time=t or it.time,
+                              breather=bool(d.get("breather"))))
     unused = [idx[r] for r in data.get("unused", []) if r in idx and r not in used]
     used |= {_rel(folder, x) for x in unused}
     unused += sorted((it for r, it in idx.items() if r not in used), key=lambda it: it.time)
     return shots, unused, bool(data.get("edited"))
 
 
-def cmd_plan(folder):
+def cmd_plan(folder, breathers=None):
     """자동 구성만 해서 _구성.json으로 저장 (편집 화면에서 고치기 전 단계)."""
     folder = Path(folder)
     shots, unused = plan(folder)
+    shots = insert_breathers(shots, breathers or [])
     if shots:
         save_plan(folder, shots, unused)
     return shots, unused
@@ -1967,21 +2051,23 @@ def cmd_plan(folder):
 def cmd_plan_all(root, keep_edited=True):
     """모든 폴더 자동 구성. keep_edited면 편집 화면에서 고쳐 저장한 폴더는 그대로 둠."""
     out = []
-    for f in subfolders(root):
+    folders = subfolders(root)
+    shares = breather_shares(root, folders)
+    for f in folders:
         loaded = load_plan(f) if keep_edited else None
         if loaded and loaded[0] and loaded[2]:
             log(f"[3] {f.name}: 편집한 구성 유지")
             out.append(f)
             continue
-        log(f"[3] 자동 구성: {f.name}")
-        shots, unused = cmd_plan(f)
+        log(f"[3] 자동 구성: {f.name}" + (f" (환기용 {len(shares.get(f, []))}개)" if shares.get(f) else ""))
+        shots, unused = cmd_plan(f, shares.get(f))
         if shots:
             out.append(f)
     return out
 
 
 # ------------------------------- build -------------------------------
-def cmd_build(folder, preview=False, final=False, use_saved=False):
+def cmd_build(folder, preview=False, final=False, use_saved=False, breathers=None):
     folder = Path(folder)
     loaded = load_plan(folder) if use_saved else None
     # use_saved=True: 저장된 구성 사용 / "edited": 편집 화면에서 고친 구성만 사용 / False: 항상 새로 자동 구성
@@ -1990,6 +2076,7 @@ def cmd_build(folder, preview=False, final=False, use_saved=False):
         log(f"  {folder.name}: 저장된(편집한) 구성 사용")
     else:
         shots, unused = plan(folder)
+        shots = insert_breathers(shots, breathers or [])
         if shots:
             save_plan(folder, shots, unused)
     if not shots:
@@ -2056,10 +2143,11 @@ def write_combined(root, results, final=False):
 def cmd_build_all(root, preview=False, final=False, use_saved=False):
     root = Path(root)
     folders = subfolders(root)
+    shares = breather_shares(root, folders)
     results = []
     for f in folders:
         log(f"[3] 샷 구성: {f.name}")
-        r = cmd_build(f, preview, final, use_saved)
+        r = cmd_build(f, preview, final, use_saved, shares.get(f))
         if r:
             results.append(r)
     if len(results) >= 2 or (results and folders[0] != root):
@@ -2090,11 +2178,15 @@ def main():
     d = sp.add_parser("all", help="organize→sort→build 한 번에")
     d.add_argument("src"); d.add_argument("out")
     d.add_argument("--by", choices=["date", "folder"], default="date")
+    d.add_argument("--loose", choices=["breather", "date"], default="breather",
+                   help="folder 방식에서 폴더 밖 파일: breather=모든 영상에 환기용, date=날짜 같은 폴더로")
     d.add_argument("--preview", action="store_true")
     d.add_argument("--final", action="store_true")
     for x in (c, d):
         x.add_argument("--no-pair", action="store_true", help="가로 연속샷에 영상 2개 배치 안 함")
     args = ap.parse_args()
+    if getattr(args, "loose", None):
+        apply_settings(loose_mode=args.loose)
     if getattr(args, "no_pair", False):
         apply_settings(video_pair=False)
 

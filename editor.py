@@ -240,9 +240,7 @@ class EditorWindow(ctk.CTkToplevel):
                 return f"영상이 너무 짧아요 (이 연속샷엔 {need / core.FPS:.1f}초 이상 필요)."
             return None
         if pos[0] == "single":
-            if not it.is_video and not is_h_photo(it):
-                return "세로 사진은 한장샷에 넣을 수 없어요."
-            return None
+            return None                     # 세로 사진도 한장샷 가능 (흐린 배경 위에 사진 전체)
         return None
 
     def put(self, pos, it):
@@ -334,8 +332,6 @@ class EditorWindow(ctk.CTkToplevel):
         it = self.get(self.sel)
         if it is None:
             return
-        if not it.is_video and not is_h_photo(it):
-            return self.warn("세로 사진은 한장샷으로 쓸 수 없어요.")
         if self.sel[0] in ("video", "single"):
             return self.warn("이 자료는 지금 자리에서 뺄 수 없어요. 안 쓴 자료에 있는 것을 골라 주세요.")
         self.snapshot()
@@ -405,7 +401,7 @@ class EditorWindow(ctk.CTkToplevel):
         if s["kind"] == "grid":
             title = f"#{i + 1}  {'가로 4칸' if s['orient'] == 'H' else '세로 3칸'} 연속 ×{s['k']}"
         else:
-            title = f"#{i + 1}  한장샷" + (" (영상)" if s["kind"] == "single_video" else "")
+            title = f"#{i + 1}  한장샷" + (" (영상)" if s["kind"] == "single_video" else "") + (" · 환기" if s.get("breather") else "")
         lt = tk.Label(head, text=title, bg="#F7F8FA", fg=T.TEXT, font=(T.FAMILY, 11, "bold"), width=17, anchor="w")
         lt.pack(anchor="w")
         lt.bind("<Button-1>", lambda e, i=i: self._pick_shot(i))

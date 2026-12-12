@@ -22,6 +22,7 @@ LABEL_FORMATS = {
     "2026-11-20 …": "{date}",
 }
 BY_OPTS = {"촬영 날짜별": "date", "폴더 이름 그대로": "folder"}
+LOOSE_OPTS = {"모든 영상에 환기용으로": "breather", "날짜가 같은 폴더로": "date"}
 AI_LEVELS = {"엄격 (확실한 것만)": 0.80, "보통": 0.65, "적극 (많이 걸러냄)": 0.50}
 EXIT_OPTS = {"영상 마지막 퇴장": "last", "영상 먼저 퇴장": "first"}
 CAPTION_POS = ["상단 왼쪽", "상단 중앙", "상단 오른쪽", "하단 왼쪽", "하단 중앙", "하단 오른쪽"]
@@ -29,7 +30,7 @@ DEFAULTS = dict(src="", out="", by="date", label="1일차, 2일차 …", mode="r
                 video_exit="영상 마지막 퇴장", letterbox=True, caption=True, caption_pos="하단 왼쪽", ai=True,
                 ai_level="보통", fps="29.97", fade=13, still=3.0, shots=3, single_every=3, video_quadrant=1, v=2,
                 caption_style=dict(DEFAULT_STYLE), caption_texts={}, trans_in="디졸브 (기본)",
-                trans_change="디졸브 (기본)", open_editor=True)
+                trans_change="디졸브 (기본)", open_editor=True, loose="모든 영상에 환기용으로")
 FX_NAMES = list(core.TRANSITIONS) + [core.RANDOM_FX]
 
 
@@ -66,7 +67,8 @@ class App(ctk.CTk):
         if self.cfg.get("v", 1) < 2:                         # 예전 설정이면 한장샷 빈도 새 기본값(3)으로
             self.cfg["single_every"], self.cfg["v"] = 3, 2
         for k, opts in (("video_exit", EXIT_OPTS), ("trans_in", FX_NAMES), ("trans_change", FX_NAMES),
-                        ("ai_level", AI_LEVELS), ("label", LABEL_FORMATS), ("caption_pos", CAPTION_POS)):
+                        ("ai_level", AI_LEVELS), ("label", LABEL_FORMATS), ("caption_pos", CAPTION_POS),
+                        ("loose", LOOSE_OPTS)):
             if self.cfg.get(k) not in opts:
                 self.cfg[k] = DEFAULTS[k]
         self.cfg["caption_style"] = dict(DEFAULT_STYLE, **(self.cfg.get("caption_style") or {}))
@@ -86,6 +88,7 @@ class App(ctk.CTk):
         by = next((k for k, v in BY_OPTS.items() if v == c["by"]), "촬영 날짜별")
         self.v_by = tk.StringVar(value=by)
         self.v_label = tk.StringVar(value=c["label"])
+        self.v_loose = tk.StringVar(value=c["loose"])
         self.v_review = tk.BooleanVar(value=c["mode"] == "review")
         self.v_preview = tk.BooleanVar(value=c["preview"])
         self.v_final = tk.BooleanVar(value=c["final"])
@@ -151,6 +154,9 @@ class App(ctk.CTk):
         r = T.row(c1, "일차 폴더 이름 형식")
         self.cb_label = T.option(r.right, self.v_label, list(LABEL_FORMATS), width=170)
         self.cb_label.pack()
+        r = T.row(c1, "하위 폴더에 안 넣은 파일", "폴더 이름 방식일 때 · 환기용: 카테고리 상관없이 영상 중간중간 한 번씩")
+        self.cb_loose = T.option(r.right, self.v_loose, list(LOOSE_OPTS), width=190)
+        self.cb_loose.pack()
         self._pad(c1)
 
         c2 = self._card("영상 스타일")
@@ -279,6 +285,7 @@ class App(ctk.CTk):
     def _sync(self):
         st = "normal" if BY_OPTS.get(self.v_by.get()) == "date" else "disabled"
         self.cb_label.configure(state=st)
+        self.cb_loose.configure(state="disabled" if st == "normal" else "normal")
 
     def _pick_src(self):
         d = filedialog.askdirectory(title="받은 자료 폴더 선택")
@@ -309,7 +316,7 @@ class App(ctk.CTk):
                      video_quadrant=int(self.v_vq.get()), open_editor=self.v_editor.get(),
                      trans_in=self.v_tin.get(), trans_change=self.v_tch.get(),
                      caption_style=self.cfg.get("caption_style", dict(DEFAULT_STYLE)),
-                     caption_texts=dict(core.CAPTION_TEXTS))
+                     caption_texts=dict(core.CAPTION_TEXTS), loose=self.v_loose.get())
         except (tk.TclError, ValueError):
             messagebox.showerror(APP_NAME, "자세한 설정에 숫자가 아닌 값이 있어요.")
             return None
@@ -322,7 +329,8 @@ class App(ctk.CTk):
                             caption_pos=c["caption_pos"], ai_filter=c["ai"],
                             ai_level=AI_LEVELS.get(c["ai_level"], 0.65),
                             caption_style=dict(c["caption_style"], texts=c["caption_texts"]),
-                            trans_in=c["trans_in"], trans_change=c["trans_change"])
+                            trans_in=c["trans_in"], trans_change=c["trans_change"],
+                            loose_mode=LOOSE_OPTS.get(c["loose"], "breather"))
         return c
 
     def save_cfg(self):
