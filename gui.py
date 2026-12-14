@@ -16,6 +16,7 @@ from editor import EditorWindow
 APP_NAME = "VideoAuto"
 SETTINGS = Path.home() / ".videoauto_jun.json"
 ERROR_FILE = Path.home() / "VideoAuto_오류.txt"
+SINGLE_MIN = "최소"
 OLD_SETTINGS = Path.home() / ".church_auto_edit.json"       # 예전 버전 설정 이어받기
 LABEL_FORMATS = {
     "1일차, 2일차 …": "{n}일차",
@@ -29,7 +30,7 @@ EXIT_OPTS = {"영상 마지막 퇴장": "last", "영상 먼저 퇴장": "first"}
 CAPTION_POS = ["상단 왼쪽", "상단 중앙", "상단 오른쪽", "하단 왼쪽", "하단 중앙", "하단 오른쪽"]
 DEFAULTS = dict(src="", out="", by="date", label="1일차, 2일차 …", mode="review", preview=True, final=False, pair=True,
                 video_exit="영상 마지막 퇴장", letterbox=True, caption=True, caption_pos="하단 왼쪽", ai=True,
-                ai_level="보통", fps="29.97", fade=13, still=3.0, shots=3, single_every=3, video_quadrant=1, v=2,
+                ai_level="보통", fps="29.97", fade=13, still=3.0, shots=3, single_every=0, video_quadrant=1, v=3,
                 caption_style=dict(DEFAULT_STYLE), caption_texts={}, trans_in="디졸브 (기본)",
                 trans_change="디졸브 (기본)", open_editor=True, loose="모든 영상에 환기용으로")
 FX_NAMES = list(core.TRANSITIONS) + [core.RANDOM_FX]
@@ -65,8 +66,8 @@ class App(ctk.CTk):
                 self.cfg.update(json.loads(f.read_text(encoding="utf-8")))
             except Exception:
                 pass
-        if self.cfg.get("v", 1) < 2:                         # 예전 설정이면 한장샷 빈도 새 기본값(3)으로
-            self.cfg["single_every"], self.cfg["v"] = 3, 2
+        if self.cfg.get("v", 1) < 3:                         # 예전 설정이면 한장샷 새 기본값(최소)으로
+            self.cfg["single_every"], self.cfg["v"] = 0, 3
         for k, opts in (("video_exit", EXIT_OPTS), ("trans_in", FX_NAMES), ("trans_change", FX_NAMES),
                         ("ai_level", AI_LEVELS), ("label", LABEL_FORMATS), ("caption_pos", CAPTION_POS),
                         ("loose", LOOSE_OPTS)):
@@ -111,7 +112,7 @@ class App(ctk.CTk):
         self.v_fade = tk.StringVar(value=str(c["fade"]))
         self.v_still = tk.StringVar(value=str(c["still"]))
         self.v_shots = tk.StringVar(value=str(c["shots"]))
-        self.v_single = tk.StringVar(value=str(c["single_every"]))
+        self.v_single = tk.StringVar(value=SINGLE_MIN if not int(c["single_every"] or 0) else str(c["single_every"]))
         self.v_vq = tk.StringVar(value=str(c["video_quadrant"]))
         self.v_pair = tk.BooleanVar(value=c["pair"])
         self.v_exit = tk.StringVar(value=c["video_exit"])
@@ -267,7 +268,8 @@ class App(ctk.CTk):
         num_row("페이드·전환 길이 (프레임)", self.v_fade, [str(x) for x in (6, 8, 10, 13, 15, 20, 24, 30)])
         num_row("사진 지속 (초)", self.v_still, ["2.0", "2.5", "3.0", "3.5", "4.0", "5.0"])
         num_row("연속샷 길이 (샷 수)", self.v_shots, [str(x) for x in range(1, 7)])
-        num_row("한장샷 간격 (연속샷 몇 개마다)", self.v_single, [str(x) for x in range(1, 7)])
+        num_row("한장샷 간격 (연속샷 몇 개마다)", self.v_single, [SINGLE_MIN] + [str(x) for x in range(2, 7)],
+                "최소 = 첫 샷과 연속샷에 못 넣은 영상만 한장샷")
         num_row("가로 영상 자리 (사분면)", self.v_vq, ["1", "2", "3", "4"], "1=오른쪽 위, 2=왼쪽 위, 3=왼쪽 아래, 4=오른쪽 아래")
         r = T.row(p, "가로 연속샷에 영상 2개 대칭 배치", "2·4사분면 / 1·3사분면을 번갈아")
         T.switch(r.right, self.v_pair).pack(side="right")
@@ -322,9 +324,9 @@ class App(ctk.CTk):
                      preview=self.v_preview.get(), final=self.v_final.get(), pair=self.v_pair.get(),
                      video_exit=self.v_exit.get(), letterbox=self.v_lb.get(),
                      caption=self.v_cap.get(), caption_pos=self.v_cpos.get(),
-                     ai=self.v_ai.get(), ai_level=self.v_ai_level.get(), v=2,
+                     ai=self.v_ai.get(), ai_level=self.v_ai_level.get(), v=3,
                      fps=self.v_fps.get(), fade=int(self.v_fade.get()), still=float(self.v_still.get()),
-                     shots=int(self.v_shots.get()), single_every=int(self.v_single.get()),
+                     shots=int(self.v_shots.get()), single_every=0 if self.v_single.get() == SINGLE_MIN else int(self.v_single.get()),
                      video_quadrant=int(self.v_vq.get()), open_editor=self.v_editor.get(),
                      trans_in=self.v_tin.get(), trans_change=self.v_tch.get(),
                      caption_style=self.cfg.get("caption_style", dict(DEFAULT_STYLE)),

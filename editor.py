@@ -126,8 +126,10 @@ class EditorWindow(ctk.CTkToplevel):
         self.photos = []
         self.tl_photos = []
         self.pps = 36                       # 타임라인: 1초당 픽셀
-        self.play_job = None
         self.play_token = 0
+        self.playing = False
+        self.frame_cache = {}               # 샷 미리보기 프레임 (최근 몇 개만)
+        self.rendering = set()
 
         # ---- 위 막대
         top = ctk.CTkFrame(self, fg_color="transparent")
@@ -188,6 +190,7 @@ class EditorWindow(ctk.CTkToplevel):
         self.insp.pack(side="left", fill="both", expand=True)
 
         self.bind("<Control-z>", lambda e: self.undo())
+        self.bind("<space>", self._space)
         self.bind("<Delete>", lambda e: self._delete_key(e))
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.after(50, self.refresh)
@@ -221,6 +224,8 @@ class EditorWindow(ctk.CTkToplevel):
         self.history.append((f, copy, list(d["unused"]), self.cur_shot))
         self.history = self.history[-60:]
         d["dirty"] = True
+        if self.playing:
+            self.pause()
 
     def undo(self):
         if not self.history:
@@ -232,6 +237,8 @@ class EditorWindow(ctk.CTkToplevel):
         self.refresh()
 
     def _switch_folder(self):
+        if self.playing:
+            self.stop()
         self.cur_shot, self.sel = 0, None
         self.refresh()
 
@@ -452,15 +459,26 @@ class EditorWindow(ctk.CTkToplevel):
         # 미리보기
         pvf = ctk.CTkFrame(row, fg_color="transparent")
         pvf.pack(side="left", anchor="n")
-        self.pv = tk.Canvas(pvf, width=PV_W, height=PV_H, bg="#111", highlightthickness=0)
+        self.pv = tk.Canvas(pvf, width=PV_W, height=PV_H, bg="#111", highlightthickness=0, cursor="hand2")
         self.pv.pack()
         still = self.thumbs.shot(s, (PV_W, PV_H))
-        self._pv_still = ImageTk.PhotoImage(still.point(lambda v: int(v * 0.55)))
-        self.pv.create_image(0, 0, image=self._pv_still, anchor="nw")
-        self.pv.create_text(PV_W // 2, PV_H // 2, text="▶  미리보기", fill="#fff", font=(T.FAMILY, 16, "bold"))
-        self.pv.bind("<Button-1>", lambda e: self.play())
-        self.pv_btn = T.secondary(pvf, "▶ 이 샷 미리보기 (효과 포함)", self.play, height=38)
-        self.pv_btn.pack(fill="x", pady=(6, 0))
+        self._pv_still = ImageTk.PhotoImage(still)
+        if not self.playing:
+            self.pv.create_image(0, 0, image=self._pv_still, anchor="nw")
+        self.pv.bind("<Button-1>", lambda e: self.toggle_play())
+        bar = ctk.CTkFrame(pvf, fg_color="transparent")
+        bar.pack(fill="x", pady=(8, 0))
+        self.b_play = ctk.CTkButton(bar, text="", width=44, height=44, corner_radius=22, fg_color=T.BLUE,
+                                    hover_color=T.BLUE_H, command=self.toggle_play)
+        self.b_play.pack(side="left")
+        self.b_stop = ctk.CTkButton(bar, text="", width=44, height=44, corner_radius=22, fg_color="#F1F3F5",
+                                    hover_color="#E5E8EB", command=self.stop)
+        self.b_stop.pack(side="left", padx=8)
+        self.play_lbl = ctk.CTkLabel(bar, text="", font=T.font(13, True), text_color=T.TEXT, anchor="w")
+        self.play_lbl.pack(side="left", padx=4)
+        ctk.CTkLabel(bar, text="스페이스바: 재생/정지", font=T.font(11), text_color=T.HINT).pack(side="right")
+        self._icons()
+        self._update_transport()
         # 효과
         fx = T.card(row)
         fx.configure(fg_color=PANEL)
@@ -636,6 +654,8 @@ class EditorWindow(ctk.CTkToplevel):
         if not d["moved"]:
             if d["i"] != self.cur_shot:
                 self.cur_shot, self.sel = d["i"], None
+                if self.playing:          # 재생 중에 다른 샷을 누르면 그 샷 미리보기로 바로 넘어감
+                    return self.start_play(d["i"])
                 self.refresh()
             return
         g = self._tl_gap(self.tl.canvasx(e.x))
@@ -718,41 +738,177 @@ class EditorWindow(ctk.CTkToplevel):
             self.swap(a, pos)
 
     # ================= 미리보기 재생 =================
-    def play(self):
-        sh = self.shots()
-        if not sh:
+    def _icons(self):
+        """재생 ▶ / 일시정지 ❚❚ / 정지 ■ 아이콘 (글꼴에 상관없이 똑같이 보이게 그림으로)."""
+        if getattr(self, "_ic", None):
             return
-        i = self.cur_shot
-        s = dict(sh[i])
-        f, _ = self.cur()
-        cap = (core.CAPTION_TEXTS.get(f.name) or f.name) if i == 0 else None
+        def make(kind, color):
+            z = 4
+            im = Image.new("RGBA", (20 * z, 20 * z), (0, 0, 0, 0))
+            d = ImageDraw.Draw(im)
+            if kind == "play":
+                d.polygon([(6 * z, 3 * z), (6 * z, 17 * z), (17 * z, 10 * z)], fill=color)
+            elif kind == "pause":
+                d.rectangle([5 * z, 4 * z, 8 * z, 16 * z], fill=color)
+                d.rectangle([12 * z, 4 * z, 15 * z, 16 * z], fill=color)
+            else:
+                d.rectangle([4 * z, 4 * z, 16 * z, 16 * z], fill=color)
+            im = im.resize((20, 20), Image.LANCZOS)
+            return ctk.CTkImage(light_image=im, dark_image=im, size=(20, 20))
+        self._ic = dict(play=make("play", "#FFFFFF"), pause=make("pause", "#FFFFFF"), stop=make("stop", T.TEXT))
+
+    def _update_transport(self, t=None, total=None):
+        try:
+            self.b_play.configure(image=self._ic["pause" if self.playing else "play"])
+            self.b_stop.configure(image=self._ic["stop"])
+            sh = self.shots()
+            txt = f"#{self.cur_shot + 1} / {len(sh)}"
+            if t is not None and total:
+                txt += f"   {t / core.FPS:4.1f} / {total / core.FPS:.1f}초"
+            elif self.playing:
+                txt += "   준비 중…"
+            self.play_lbl.configure(text=txt)
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _space(self, e):
+        if "entry" in str(e.widget).lower():
+            return
+        self.toggle_play()
+        return "break"
+
+    def toggle_play(self):
+        if self.playing:
+            self.pause()
+        else:
+            self.start_play()
+
+    def start_play(self, i=None):
+        if not self.shots():
+            return
+        self.playing = True
         self.play_token += 1
-        token = self.play_token
-        self.pv.delete("all")
-        self.pv.create_text(PV_W // 2, PV_H // 2, text="미리보기 준비 중…", fill="#fff", font=(T.FAMILY, 14, "bold"))
+        self._play_shot(self.cur_shot if i is None else i, self.play_token)
+
+    def pause(self):
+        """일시정지: 지금 샷에 멈춤 (다시 ▶ 누르면 이 샷 처음부터)."""
+        self.playing = False
+        self.play_token += 1
+        self._update_transport()
+
+    def stop(self):
+        """정지: 재생을 멈추고 화면을 샷 첫 모습으로."""
+        self.playing = False
+        self.play_token += 1
+        try:
+            self.tl.delete("playhead")
+            self.pv.delete("all")
+            self.pv.create_image(0, 0, image=self._pv_still, anchor="nw")
+        except (tk.TclError, AttributeError):
+            pass
+        self._update_transport()
+
+    def _sig(self, i):
+        """샷 모습이 바뀌었는지 알아보는 열쇠 (바뀌면 미리보기를 다시 만듦)."""
+        s = self.shots()[i]
+        f, _ = self.cur()
+        if s["kind"] == "grid":
+            body = (s["orient"], s["k"], tuple(str(x.path) for x in s["videos"]), tuple(s["vslots"]),
+                    tuple((k, tuple(str(x.path) if x else "" for x in v)) for k, v in sorted(s["cells"].items())))
+        else:
+            body = (str(s["item"].path), s.get("motion"))
+        cap = (core.CAPTION_TEXTS.get(f.name) or f.name) if i == 0 else None
+        return (str(f), s["kind"], body, tuple(sorted((s.get("fx") or {}).items(), key=str)), cap)
+
+    def _render(self, i, then=None):
+        """i번째 샷 미리보기 프레임을 뒤에서 만들어 두기."""
+        sh = self.shots()
+        if not (0 <= i < len(sh)):
+            return
+        key = self._sig(i)
+        if key in self.frame_cache:
+            if then:
+                then()
+            return
+        if key in self.rendering:
+            if then:
+                self.after(150, lambda: self._render(i, then))
+            return
+        self.rendering.add(key)
+        shot = dict(sh[i])
+        cap = key[-1]
 
         def work():
+            frames, err = None, None
             try:
-                clips, total, _ = core.timeline([s], caption=cap)
+                clips, total, _ = core.timeline([shot], caption=cap)
                 core.prepare_preview(clips, scale=PV_W / core.W * 1.4)
                 pv = core.Previewer(clips, PV_W)
                 frames = [pv.frame(t) for t in range(total)]
                 pv.close()
-                self.after(0, lambda: self._animate(frames, 0, token))
             except Exception as ex:
-                self.after(0, lambda: self.warn(f"미리보기를 못 만들었어요: {ex}"))
+                err = ex
+
+            def done():
+                self.rendering.discard(key)
+                if err is not None:
+                    self.warn(f"미리보기를 못 만들었어요: {err}")
+                    if self.playing:
+                        self.stop()
+                    return
+                self.frame_cache[key] = frames
+                while len(self.frame_cache) > 4:
+                    self.frame_cache.pop(next(iter(self.frame_cache)))
+                if then:
+                    then()
+            try:
+                self.after(0, done)
+            except (tk.TclError, RuntimeError):
+                pass
         threading.Thread(target=work, daemon=True).start()
 
-    def _animate(self, frames, n, token):
+    def _play_shot(self, i, token):
+        if token != self.play_token or not self.winfo_exists():
+            return
+        sh = self.shots()
+        if i >= len(sh):                  # 끝까지 재생함
+            self.cur_shot = len(sh) - 1
+            return self.stop()
+        if i != self.cur_shot:            # 다음 샷으로 넘어가면 편집 칸·타임라인 선택도 그 샷으로
+            self.cur_shot, self.sel = i, None
+            self.refresh()
+        key = self._sig(i)
+        frames = self.frame_cache.get(key)
+        if frames is None:
+            self._update_transport()
+            try:
+                self.pv.delete("all")
+                self.pv.create_image(0, 0, image=self._pv_still, anchor="nw")
+                self.pv.create_text(PV_W // 2, PV_H // 2, text="준비 중…", fill="#fff", font=(T.FAMILY, 14, "bold"))
+            except tk.TclError:
+                pass
+            return self._render(i, lambda: self._play_shot(i, token))
+        self._render(i + 1)               # 다음 샷은 미리 만들어 둠 (끊김 없이 이어지게)
+        self._animate(frames, 0, token, i)
+
+    def _animate(self, frames, n, token, i):
         if token != self.play_token or not self.winfo_exists():
             return
         if n >= len(frames):
-            self.pv.create_text(PV_W - 10, PV_H - 12, text="↻ 다시 보기", anchor="e", fill="#fff", font=(T.FAMILY, 11, "bold"))
-            return
+            return self._play_shot(i + 1, token)
         self._pv_frame = ImageTk.PhotoImage(Image.fromarray(frames[n]))
         self.pv.delete("all")
         self.pv.create_image(0, 0, image=self._pv_frame, anchor="nw")
-        self.after(int(1000 / core.FPS), lambda: self._animate(frames, n + 1, token))
+        lay = self._layout()
+        if i < len(lay):
+            x0, x1 = lay[i]
+            x = x0 + (x1 - x0) * n / max(1, len(frames))
+            self.tl.delete("playhead")
+            self.tl.create_line(x, 14, x, 26 + TL_H + 6, fill="#E5484D", width=2, tags="playhead")
+            self.tl.create_polygon(x - 6, 12, x + 6, 12, x, 20, fill="#E5484D", outline="", tags="playhead")
+        if n % 3 == 0:
+            self._update_transport(n, len(frames))
+        self.after(int(1000 / core.FPS), lambda: self._animate(frames, n + 1, token, i))
 
     # ================= 저장·만들기 =================
     def save_all(self, quiet=False):
@@ -773,6 +929,7 @@ class EditorWindow(ctk.CTkToplevel):
 
     def build(self):
         self.save_all(quiet=True)
+        self.playing = False
         self.play_token += 1
         if self.on_build:
             self.on_build()

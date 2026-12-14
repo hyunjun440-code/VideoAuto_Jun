@@ -41,7 +41,7 @@ TIMEBASE, NTSC = 30, True  # 29.97fps. 30fps 정수면 NTSC=False
 FADE = 13                  # 페이드 인/아웃 길이 & 사진 간 등장 간격 (프레임)
 STILL = 90                 # 스틸 이미지 지속시간 (3초)
 SECTION_SHOTS = 3          # 연속샷 하나에 들어가는 샷 수 (3 → 가로 12장 / 세로 9장)
-SINGLE_EVERY = 3           # 연속샷 N개마다 한장샷 1개 (가로·세로가 같은 종류로 붙는 곳엔 별도로 들어감)
+SINGLE_EVERY = 0           # 0 = 한장샷 최소(첫 샷·남은 영상만). N이면 연속샷 N개마다 한장샷 1개 + 같은 종류가 붙는 곳에도
 OPEN_WITH_SINGLE = True    # 첫 샷을 한장샷(전체/풍경)으로 시작
 GAP = 0                    # 분할 칸 사이 여백(px)
 # 사분면 번호(수학식: 1=우상, 2=좌상, 3=좌하, 4=우하) → (열, 행)
@@ -963,7 +963,8 @@ def interleave(a, b):
 def plan(folder):
     pools = gather(folder)
     est = len(pools["H_close"] + pools["H_wide"]) / (4 * SECTION_SHOTS) + len(pools["V"]) / (3 * SECTION_SHOTS)
-    n_single = min(len(pools["H_wide"]), math.ceil(est / SINGLE_EVERY) + (1 if OPEN_WITH_SINGLE else 0))
+    n_open = 1 if OPEN_WITH_SINGLE else 0
+    n_single = min(len(pools["H_wide"]), (math.ceil(est / SINGLE_EVERY) if SINGLE_EVERY > 0 else 0) + n_open)
     # 한장샷 확보 수·방식을 바꿔 가며 가장 좋은 구성을 고름.
     # 점수: 꼭 필요한 한장샷 자리(맨 앞·같은 종류 사이) 비움 3점, 못 쓴 사진·영상 2점, 한장샷 1개 0.4점 (낮을수록 좋음)
     best = None
@@ -971,7 +972,10 @@ def plan(folder):
         for extra_ok in (False, True):
             final, unused, extra, missing = _plan(pools, ns, extra_ok)
             n_single_used = sum(1 for x in final if x["kind"] != "grid")
-            score = 3 * missing + 2 * len(unused) + 0.4 * n_single_used
+            if SINGLE_EVERY > 0:
+                score = 3 * missing + 2 * len(unused) + 0.4 * n_single_used
+            else:   # 한장샷 최소: 남는 사진은 한장샷 대신 '안 쓴 자료'로 (편집 화면 자료함에서 직접 넣을 수 있음)
+                score = 3 * missing + sum(2 if x.is_video else 1 for x in unused) + 1.5 * n_single_used
             if best is None or score < best[0]:
                 best = (score, final, unused)
     return best[1], best[2]
@@ -1062,11 +1066,12 @@ def _plan(pools, n_single, extra_ok=False):
     singles.sort(key=lambda s: s["time"])
     # 한장샷 끼워 넣을 자리: ①같은 종류가 붙은 곳 ②SINGLE_EVERY 간격 ③맨 앞
     slots = set()
-    for i in range(1, len(seq)):
-        if seq[i]["orient"] == seq[i - 1]["orient"]:
+    if SINGLE_EVERY > 0:
+        for i in range(1, len(seq)):
+            if seq[i]["orient"] == seq[i - 1]["orient"]:
+                slots.add(i)
+        for i in range(SINGLE_EVERY, len(seq), SINGLE_EVERY):
             slots.add(i)
-    for i in range(SINGLE_EVERY, len(seq), SINGLE_EVERY):
-        slots.add(i)
     if OPEN_WITH_SINGLE:
         slots.add(0)
     if not seq:
@@ -1085,7 +1090,7 @@ def _plan(pools, n_single, extra_ok=False):
                    - (600 if s["kind"] == "single_video" else 0))
         remaining.remove(best)
         chosen[i] = best
-    must = {i for i in slots if (i == 0 and OPEN_WITH_SINGLE) or (0 < i < len(seq) and seq[i]["orient"] == seq[i - 1]["orient"])}
+    must = {i for i in slots if (i == 0 and OPEN_WITH_SINGLE) or (SINGLE_EVERY > 0 and 0 < i < len(seq) and seq[i]["orient"] == seq[i - 1]["orient"])}
     missing = len(must - set(chosen))          # 꼭 필요한 자리(맨 앞·같은 종류 사이)를 못 채운 수
     final = []
     for i in range(len(seq) + 1):
@@ -1096,7 +1101,7 @@ def _plan(pools, n_single, extra_ok=False):
     # 남은 한장샷: 영상(또는 extra_ok일 때 사진)만 연속샷 사이 빈자리 중 시간이 가장 가까운 곳에 추가.
     # 사진은 되도록 한장샷을 늘리지 않고 '남음'으로 처리 → plan()이 확보 수를 줄여 연속샷에 돌려보냄
     for s in remaining:
-        if s.get("reserve") and not extra_ok:
+        if s["kind"] == "single" and not extra_ok and (s.get("reserve") or SINGLE_EVERY == 0):
             s["unused"] = True
             continue
         cands = [j for j in range(1, len(final)) if final[j - 1]["kind"] == "grid" and final[j]["kind"] == "grid"]
@@ -1108,7 +1113,7 @@ def _plan(pools, n_single, extra_ok=False):
         pos = min(cands, key=lambda j: abs((final[min(j, len(final) - 1)]["time"] - s["time"]).total_seconds()))
         final.insert(pos, s)
     extra = sum(1 for s in remaining if s.get("unused") and s["kind"] == "single")
-    missing = (1 if OPEN_WITH_SINGLE and final and final[0]["kind"] == "grid" else 0) + sum(
+    missing = (1 if OPEN_WITH_SINGLE and final and final[0]["kind"] == "grid" else 0) + (SINGLE_EVERY > 0) * sum(
         1 for j in range(1, len(final)) if final[j]["kind"] == "grid" and final[j - 1]["kind"] == "grid"
         and final[j]["orient"] == final[j - 1]["orient"])
     unused = [s["item"] for s in remaining if s.get("unused")] + v_left
@@ -1268,12 +1273,14 @@ def timeline(shots, caption=None):
                 clips.append(dict(track=1, start=t, end=t + dur, item=it, kind=s["kind"], head="black",
                                   tail="black", rect=(0, 0, W, H), motion=s.get("motion"), shot=no))
             cap = caption if (CAPTION and caption and no == 1) else None
-            if LETTERBOX:          # 검은 여백: 페이드 없이 그대로 (원래 그 비율인 것처럼)
+            portrait = it.a.get("h", 0) > it.a.get("w", 0)
+            if LETTERBOX and not portrait:   # 검은 여백: 페이드 없이 그대로 (원래 그 비율인 것처럼). 세로 자료는 여백 없이 꽉 차게
                 clips.append(dict(track=5, start=t, end=t + dur, item=it, kind="overlay", head="none",
                                   tail="none", rect=(0, 0, W, H), shot=no, caption=None, name="레터박스"))
             if cap:                # 자막은 사진과 같이 페이드
                 clips.append(dict(track=6, start=t, end=t + dur, item=it, kind="overlay", head="black",
-                                  tail="black", rect=(0, 0, W, H), shot=no, caption=cap, name=f"자막_{cap}"))
+                                  tail="black", rect=(0, 0, W, H), shot=no, caption=cap, name=f"자막_{cap}",
+                                  bh=0 if portrait else None))
             rows.append([no, ("한장샷" if s["kind"] == "single" else "한장샷(영상)") + (" 환기용" if s.get("breather") else ""),
                          tc(t), "전체", it.name, s.get("motion") or ""])
             s["start"], s["end"] = t, t + dur
@@ -1360,7 +1367,7 @@ def prepare_preview(clips, scale=0.5):
             x, y, w, h = c["rect"]
             c["preview_crop"] = smart_crop(small(it.path), max(2, int(w * scale)), max(2, int(h * scale)), it.a.get("faces"))
         elif c["kind"] == "overlay":
-            c["preview_overlay"] = make_overlay(c["caption"])
+            c["preview_overlay"] = make_overlay(c["caption"], c.get("bh"))
         elif c["kind"] == "single":
             im = small(it.path)
             sw, sh = int(W * scale * SINGLE_RENDER), int(H * scale * SINGLE_RENDER)
@@ -1439,9 +1446,8 @@ def video_frame(path, sec=1.0):
 
 
 def fit_box(aw, ah):
-    """세로 영상을 넣을 크기: 위아래 검은 여백 안쪽에 영상 전체가 들어가게."""
-    bh = letterbox_h()
-    sc = min(W / aw, (H - 2 * bh) / ah)
+    """세로 영상을 넣을 크기: 화면 높이에 맞춰 영상 전체가 들어가게 (세로 한장샷은 검은 여백 없음)."""
+    sc = min(W / aw, H / ah)
     return sc, int(round(aw * sc)) // 2 * 2, int(round(ah * sc)) // 2 * 2
 
 
@@ -1472,11 +1478,11 @@ def prepare_assets(clips, outdir):
             c["preview_crop"] = crop
             c["asset_wh"] = (W, H)
         elif c["kind"] == "overlay":
-            key = c["caption"] or ""
+            key = (c["caption"] or "", c.get("bh"))
             if key not in overlays:
-                img = make_overlay(c["caption"])
-                safe = "".join(ch if ch.isalnum() or ch in " _-·" else "_" for ch in key)[:40]
-                f = rd / (f"자막_{safe}.png" if key else "레터박스.png")
+                img = make_overlay(c["caption"], c.get("bh"))
+                safe = "".join(ch if ch.isalnum() or ch in " _-·" else "_" for ch in key[0])[:40]
+                f = rd / (f"자막_{safe}{'_세로' if key[1] == 0 else ''}.png" if key[0] else "레터박스.png")
                 img.save(f)
                 overlays[key] = (f, img)
             c["asset"], c["preview_overlay"] = overlays[key]
@@ -1517,11 +1523,11 @@ def letterbox_h():
     return max(0, int(round((H - W / LETTERBOX) / 2)))
 
 
-def make_overlay(caption):
+def make_overlay(caption, bh=None):
     """단독샷 위에 얹는 전체화면 투명 PNG: caption이 없으면 위아래 검은 여백, 있으면 자막 글자만."""
     img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-    bh = letterbox_h()
+    bh = letterbox_h() if bh is None else bh
     if bh and not caption:
         d.rectangle([0, 0, W, bh - 1], fill=(0, 0, 0, 255))
         d.rectangle([0, H - bh, W, H], fill=(0, 0, 0, 255))
