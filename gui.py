@@ -12,6 +12,7 @@ import updater
 from version import VERSION
 from caption_dialog import CaptionDialog, DEFAULT_STYLE
 from editor import EditorWindow
+from fx_picker import fx_button
 
 APP_NAME = "VideoAuto"
 SETTINGS = Path.home() / ".videoauto_jun.json"
@@ -81,6 +82,21 @@ class App(ctk.CTk):
         self._build()
         self.after(100, self._poll)
         self.after(1500, lambda: self.check_update(quiet=True))
+        self.editor_open = False
+        self._scale_job = None
+        self.bind("<Configure>", self._on_resize)
+
+    def _on_resize(self, e):
+        if e.widget is not self or self.editor_open:
+            return
+        if self._scale_job:
+            self.after_cancel(self._scale_job)
+        self._scale_job = self.after(250, self.rescale)
+
+    def rescale(self):
+        """창을 키우면(전체화면 등) 화면 요소도 같은 비율로 커지게."""
+        self._scale_job = None
+        T.apply_scale(T.fit_scale(self, 720, 860, hi=1.8))
 
     def report_callback_exception(self, exc, val, tb):
         """화면(버튼·편집 창 등)에서 난 오류를 그냥 묻히지 않게: 작업 기록 + 오류 파일 + 알림."""
@@ -174,9 +190,9 @@ class App(ctk.CTk):
 
         c2 = self._card("영상 스타일")
         r = T.row(c2, "전환 효과 · 나타나고 사라질 때", "칸과 한장샷이 화면에 들어오고 나갈 때")
-        T.option(r.right, self.v_tin, FX_NAMES).pack()
+        fx_button(r.right, self.v_tin, extras=[core.RANDOM_FX], width=210).pack()
         r = T.row(c2, "전환 효과 · 사진이 바뀔 때", "연속샷 칸 안에서 다음 사진으로 넘어갈 때")
-        T.option(r.right, self.v_tch, FX_NAMES).pack()
+        fx_button(r.right, self.v_tch, extras=[core.RANDOM_FX], width=210).pack()
         r = T.row(c2, "세션 자막", "세션 첫 한장샷에 '1일차' 같은 제목")
         T.switch(r.right, self.v_cap).pack(side="right")
         r = T.row(c2, "자막 위치 · 모양", "글꼴, 크기, 자간, 색을 바꾸고 끌어서 옮겨요")
@@ -410,8 +426,11 @@ class App(ctk.CTk):
             if c:
                 self._run(self._job_build, c)
         try:
+            self.editor_open = True
             ed = EditorWindow(self, self.cfg["out"], folders, on_build=build)
+            ed.bind("<Destroy>", lambda e: e.widget is ed and self._editor_closed(), add="+")
         except Exception as e:
+            self.editor_open = False
             err = traceback.format_exc()
             self._log(err)
             self._save_error(err)
@@ -430,6 +449,10 @@ class App(ctk.CTk):
                 pass
         for ms in (50, 300, 800):
             self.after(ms, front)
+
+    def _editor_closed(self):
+        self.editor_open = False
+        self.after(50, self.rescale)
 
     def _save_error(self, text):
         try:

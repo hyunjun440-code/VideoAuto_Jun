@@ -17,7 +17,7 @@
 
 필요: Python 3.9+, pip install -r requirements.txt  (opencv는 4.x — 5.x엔 얼굴인식이 빠짐)
 """
-import argparse, csv, datetime as dt, json, math, shutil, subprocess, sys
+import argparse, csv, datetime as dt, json, math, re, shutil, subprocess, sys
 from pathlib import Path
 from urllib.parse import quote
 from xml.sax.saxutils import escape
@@ -81,6 +81,10 @@ BURST_SEC = 600             # 이 시간(초) 안에 찍힌 사진끼리 '비슷
 SCENE_SIM = 0.85            # 장면 유사도(AI, 0~1). 이 이상 + 같은 사람이면 비슷한 컷
 SCENE_SIM_NOFACE = 0.93     # 얼굴 없는 사진(풍경 등)은 이 이상이면 비슷한 컷
 SAME_FACE = 0.45            # 얼굴 유사도(0~1). 이 이상이면 같은 사람 (다른 사람은 보통 0.3 이하)
+ZOOM_SEC = 180              # 같은 사람을 가까이/멀리서 찍은 사진인지 비교하는 시간 범위(초)
+SHOT_COMP = 0.5             # 얼굴 있는 '비슷한 컷'의 최소 구도 유사도 (같은 아이를 다른 장면에서 찍은 사진은 보통 0.4 이하)
+ZOOM_FACE = 0.6             # 가까이/멀리 컷: 얼굴 유사도가 이 이상이어야 같은 사람
+ZOOM_INLIERS = 30           # 두 사진에서 같은 지점으로 맞춰지는 특징점이 이만큼 이상이면 같은 장면
 BURST_SIM = 0.80            # 썸네일 구도(화면 배치) 유사도 기준 — 얼굴 없는 사진, 또는 AI 모델이 없을 때
 AI_FILTER = True            # 내 컴퓨터 안 AI 모델(CLIP)로 주제와 무관한 사진 골라내기
 AI_UNRELATED = 0.65         # 무관 판정 기준(0~1). 낮추면 더 많이 걸러냄(행사 사진도 걸릴 수 있음)
@@ -634,7 +638,11 @@ def similar_shot(a, b):
         scene = float(np.dot(a["clip"], b["clip"]))
         if fa and fb:
             same = float(np.dot(fa[0][1], fb[0][1])) >= SAME_FACE        # 가장 큰 얼굴이 같은 사람?
-            return same and scene >= SCENE_SIM and abs(len(fa) - len(fb)) <= 1
+            # 아이들 얼굴은 서로 비슷하게 나와서, 화면 배치(구도)도 비슷해야 같은 컷으로 봄
+            # (구도가 바뀐 가까이/멀리 컷은 same_person_zoom 이 특징점으로 따로 확인)
+            sa, sb = a.get("sig"), b.get("sig")
+            comp = float(np.dot(np.asarray(sa), np.asarray(sb)) / len(sa)) if sa and sb else 0
+            return same and scene >= SCENE_SIM and abs(len(fa) - len(fb)) <= 1 and comp >= SHOT_COMP
         if fa or fb:
             return False
         # 얼굴 없는 사진(뒷모습·풍경)은 장면도 같고 화면 배치(구도)까지 거의 같아야 함
@@ -660,6 +668,73 @@ def similar_shot(a, b):
     elif fa or fb:
         return sim >= BURST_SIM + 0.08
     return True
+
+
+_ORB = {}
+
+
+def _orb(path):
+    """사진의 특징점(ORB) — 가까이/멀리서 찍은 같은 장면인지 비교용. 이번 실행 동안만 기억."""
+    key = str(path)
+    if key not in _ORB:
+        try:
+            with Image.open(path) as im:
+                im.draft("L", (1000, 1000))
+                im = ImageOps.exif_transpose(im).convert("L")
+                im.thumbnail((900, 900))
+                g = np.asarray(im)
+            orb = cv2.ORB_create(2000)
+            kp, des = orb.detectAndCompute(g, None)
+            _ORB[key] = (np.float32([k.pt for k in kp]) if kp else None, des, g.shape)
+        except Exception:
+            _ORB[key] = (None, None, None)
+    return _ORB[key]
+
+
+def zoom_match(pa, pb):
+    """두 사진이 같은 장면을 가까이/멀리서(또는 거의 같은 자리에서) 찍은 것인지.
+    한 사진이 다른 사진의 일부를 확대한 모양으로 특징점이 맞으면 (맞은 수, 비율, 배율)을 돌려줌."""
+    if cv2 is None:
+        return None
+    ka, da, sa = _orb(pa)
+    kb, db, sb = _orb(pb)
+    if da is None or db is None or len(da) < 50 or len(db) < 50:
+        return None
+    m = cv2.BFMatcher(cv2.NORM_HAMMING).knnMatch(da, db, k=2)
+    good = [x[0] for x in m if len(x) == 2 and x[0].distance < 0.75 * x[1].distance]
+    if len(good) < ZOOM_INLIERS:
+        return None
+    src = ka[[g.queryIdx for g in good]]
+    dst = kb[[g.trainIdx for g in good]]
+    M, inl = cv2.estimateAffinePartial2D(src, dst, method=cv2.RANSAC, ransacReprojThreshold=6.0)
+    if M is None or inl is None:
+        return None
+    n = int(inl.sum())
+    scale = float(math.hypot(M[0, 0], M[1, 0])) * (max(sa) / max(sb))   # 원본 크기 기준 배율 보정
+    return n, n / max(1, len(good)), scale
+
+
+def same_person_zoom(a, b, pa, pb):
+    """같은 사람을 같은 구도로 가까이서/멀리서 찍은 사진인지 (사람 다르면 False)."""
+    if (a["w"] >= a["h"]) != (b["w"] >= b["h"]):
+        return False
+    fa, fb = a.get("fid"), b.get("fid")
+    if fa and fb:
+        # 가까운 사진의 주인공 얼굴이 먼 사진 속 얼굴 중 하나와 같은 사람이어야 함 (양쪽으로 확인)
+        best = max(max(float(np.dot(fa[0][1], f[1])) for f in fb), max(float(np.dot(fb[0][1], f[1])) for f in fa))
+        if best < ZOOM_FACE:
+            return False
+        if a.get("clip") and b.get("clip") and float(np.dot(a["clip"], b["clip"])) < 0.70:
+            return False
+        r = zoom_match(pa, pb)
+        return bool(r and r[0] >= ZOOM_INLIERS * 2 and r[1] >= 0.3)
+    if fa or fb:
+        return False
+    # 얼굴 없는 사진은 더 엄격하게
+    if a.get("clip") and b.get("clip") and float(np.dot(a["clip"], b["clip"])) < 0.85:
+        return False
+    r = zoom_match(pa, pb)
+    return bool(r and r[0] >= ZOOM_INLIERS * 2 and r[1] >= 0.45)
 
 
 def cmd_sort(folder):
@@ -750,6 +825,30 @@ def cmd_sort(folder):
                 break
             if similar_shot(cache[a.name], cache[b.name]):
                 parent[find(a)] = find(b)
+            elif (tparse[b] - tparse[a]).total_seconds() <= ZOOM_SEC and find(a) != find(b) and \
+                    same_person_zoom(cache[a.name], cache[b.name], a, b):     # 가까이/멀리서 찍은 같은 장면
+                parent[find(a)] = find(b)
+    # 아이폰 원본/편집본 (IMG_1234 ↔ IMG_E1234), 복사본 (IMG_1234 2.jpg, IMG_1234-1.jpg, IMG_1234 (1).jpg)
+    # → 같은 사진 → 1장만, 편집본·원래 이름을 남김
+    def base_name(p):
+        st = p.stem.upper().strip()
+        nocopy = re.sub(r"(\s*\(\d+\)|\s+\d{1,2}|-\d{1,2})$", "", st)
+        if nocopy == st or not re.search(r"\d{3,}$", nocopy):   # '사진 1', '사진 2' 같은 이름은 그대로
+            return st, False
+        return nocopy, True
+    edited, copies, by_base = set(), set(), {}
+    for p in cand:
+        st, is_copy = base_name(p)
+        if is_copy:
+            copies.add(p)
+        mt = re.match(r"^IMG_E(\d+)$", st)
+        if mt:
+            edited.add(p)
+            st = f"IMG_{mt.group(1)}"
+        by_base.setdefault(st, []).append(p)
+    for g in by_base.values():
+        for p in g[1:]:
+            parent[find(p)] = find(g[0])
     groups = {}
     for p in cand:
         groups.setdefault(find(p), []).append(p)
@@ -758,7 +857,7 @@ def cmd_sort(folder):
         a = cache[p.name]
         nf = len(a.get("faces") or [])
         eyes = (a["eyes"] / nf) if (nf and a.get("eyes") is not None) else 0
-        return (eyes, a["sharp"], a["w"] * a["h"])
+        return (p in edited, p not in copies, eyes, a["sharp"], a["w"] * a["h"])
     for g in groups.values():
         if len(g) > 1:
             best = max(g, key=score)
@@ -1129,38 +1228,139 @@ def _plan(pools, n_single, extra_ok=False):
 # -------------------------- 전환 효과 --------------------------
 # 화면에 보이는 이름 → 내부 효과 코드. 프리미어 XML에는 프리미어 기본 전환 이름으로 들어가고(PREMIERE_FX),
 # 완성 MP4는 Previewer가 같은 모양을 직접 그림. 프리미어가 모르는 이름은 프리미어가 디졸브로 바꿔 넣음.
-TRANSITIONS = {
-    "디졸브 (기본)": "fade",
-    "검정으로 물들이기": "dip_black",
-    "흰색으로 물들이기": "dip_white",
-    "밀기": "push",
-    "슬라이드": "slide",
-    "와이프": "wipe",
-    "원형 열기 (아이리스)": "iris",
-    "확대 디졸브": "zoom",
-    "컷 (효과 없음)": "cut",
-}
+# 프리미어 '비디오 전환' 폴더 순서대로. (화면 이름, 내부 코드, 프리미어 이름, 프리미어 분류)
+FI = "Film Impact"
+FX_CATEGORIES = [
+    ("그런지 및 왜곡", [
+        ("지진 (Earthquake)", "earthquake", "Earthquake Impacts", FI),
+        ("깜빡임 (Flicker)", "flicker", "Flicker Impacts", FI),
+        ("유리 (Glass)", "glass", "Glass Impacts", FI),
+        ("글리치 (Glitch)", "glitch", "Glitch 2.0 Impacts", FI),
+        ("그런지 (Grunge)", "grunge", "Grunge Impacts", FI),
+        ("만화경 (Kaleidoscope)", "kaleidoscope", "Kaleidoscope Impacts", FI),
+        ("액체 왜곡 (Liquid Distortion)", "liquid", "Liquid Distortion Impacts", FI),
+        ("TV 전원 (TV Power)", "tv_power", "TV Power Impacts", FI),
+        ("VHS 손상 (VHS Damage)", "vhs", "VHS Damage Impacts", FI),
+        ("혼돈 (Chaos)", "chaos", "Chaos Impacts", FI),
+    ]),
+    ("닦아내기", [
+        ("와이프", "wipe", "Wipe", "Wipe"),
+        ("직선 와이프 (Linear Wipe)", "linear_wipe", "Linear Wipe Impacts", FI),
+        ("부드러운 와이프 (Soft Wipe)", "soft_wipe", "Soft Wipe Impacts", FI),
+        ("네온 와이프 (Neon Wipe)", "neon_wipe", "Neon Wipe Impacts", FI),
+        ("별 와이프 (Star Wipe)", "star_wipe", "Star Wipe Impacts", FI),
+        ("그라데이션 와이프", "gradient_wipe", "Gradient Wipe", "Wipe"),
+        ("띠 와이프", "band_wipe", "Band Wipe", "Wipe"),
+        ("문 열기 (반 도어)", "barn_doors", "Barn Doors", "Wipe"),
+        ("시계 방향 와이프", "clock_wipe", "Clock Wipe", "Wipe"),
+        ("방사형 와이프", "radial_wipe", "Radial Wipe", "Wipe"),
+        ("쐐기 와이프", "wedge_wipe", "Wedge Wipe", "Wipe"),
+        ("바람개비", "pinwheel", "Pinwheel", "Wipe"),
+        ("인셋", "inset", "Inset", "Wipe"),
+        ("베니션 블라인드", "venetian", "Venetian Blinds", "Wipe"),
+        ("바둑판 와이프", "checker_wipe", "Checker Wipe", "Wipe"),
+        ("체커보드", "checkerboard", "CheckerBoard", "Wipe"),
+        ("무작위 블록", "random_blocks", "Random Blocks", "Wipe"),
+        ("무작위 와이프", "random_wipe", "Random Wipe", "Wipe"),
+        ("나선형 상자", "spiral_boxes", "Spiral Boxes", "Wipe"),
+        ("지그재그 블록", "zigzag", "Zig-Zag Blocks", "Wipe"),
+        ("물감 튀기기", "paint_splatter", "Paint Splatter", "Wipe"),
+    ]),
+    ("디졸브", [
+        ("디졸브 (기본)", "fade", "Cross Dissolve", "Dissolve"),
+        ("필름 디졸브", "film", "Film Dissolve", "Dissolve"),
+        ("가산 디졸브", "additive", "Additive Dissolve", "Dissolve"),
+        ("비가산 디졸브", "nonadd", "Non-Additive Dissolve", "Dissolve"),
+        ("검정으로 물들이기", "dip_black", "Dip to Black", "Dissolve"),
+        ("흰색으로 물들이기", "dip_white", "Dip to White", "Dissolve"),
+        ("부드러운 디졸브 (Dissolve Impacts)", "dissolve_impacts", "Dissolve Impacts", FI),
+        ("흐림 디졸브 (Blur Dissolve)", "blur_dissolve", "Blur Dissolve Impacts", FI),
+        ("흐림 후 색 (Blur to Color)", "blur_to_color", "Blur to Color Impacts", FI),
+        ("타들어 가기 (Burn Alpha)", "burn_alpha", "Burn Alpha Impacts", FI),
+        ("색 번짐 타기 (Burn Chroma)", "burn_chroma", "Burn Chroma Impacts", FI),
+        ("밝기 페이드 (Luma Fade)", "luma_fade", "Luma Fade Impacts", FI),
+        ("플래시 (Flash)", "flash", "Flash Impacts", FI),
+    ]),
+    ("밀기", [
+        ("밀기", "push", "Push", "Slide"),
+        ("밀기 임팩트 (Push Impacts)", "push_impacts", "Push Impacts", FI),
+        ("슬라이드", "slide", "Slide", "Slide"),
+        ("띠 슬라이드", "band_slide", "Band Slide", "Slide"),
+        ("가운데 분할", "center_split", "Center Split", "Slide"),
+        ("좌우 분할", "split", "Split", "Slide"),
+    ]),
+    ("스마트 도구", [
+        ("모양 흐름 (Shape Flow)", "shape_flow", "Shape Flow", FI),
+    ]),
+    ("애니메이션", [
+        ("블록 모션 (Block Motion)", "block_motion", "Block Motion Impacts", FI),
+        ("뒤집기 모션 (Flip Motion)", "flip_motion", "Flip Motion Impacts", FI),
+        ("접기 모션 (Fold Motion)", "fold_motion", "Fold Motion Impacts", FI),
+        ("팝 모션 (Pop Motion)", "pop_motion", "Pop Motion Impacts", FI),
+        ("당기기 모션 (Pull Motion)", "pull_motion", "Pull Motion Impacts", FI),
+        ("회전 모션 (Spin Motion)", "spin_motion", "Spin Motion Impacts", FI),
+        ("스프링 모션 (Spring Motion)", "spring_motion", "Spring Motion Impacts", FI),
+        ("이동 모션 (Travel Motion)", "travel_motion", "Travel Motion Impacts", FI),
+        ("타자기 (Typewriter)", "typewriter", "Typewriter Impacts", FI),
+    ]),
+    ("조명 및 흐름 효과", [
+        ("색 빛샘 (Chroma Leak)", "chroma_leak", "Chroma Leak Impacts", FI),
+        ("빛샘 (Light Leak)", "light_leak", "Light Leak Impacts", FI),
+        ("빛 쓸기 (Light Sweep)", "light_sweep", "Light Sweep Impacts", FI),
+        ("플레어 (Flare)", "flare", "Flare Impacts", FI),
+        ("글로우 (Glow)", "glow", "Glow Impacts", FI),
+        ("빛줄기 (Ray)", "ray", "Ray Impacts", FI),
+        ("줄무늬 빛 (Stripe)", "stripe", "Stripe Impacts", FI),
+        ("형광 (Phosphor)", "phosphor", "Phosphor Impacts", FI),
+        ("솔라라이즈 (Solarize)", "solarize", "Solarize Impacts", FI),
+        ("방향 흐림 (Directional Blur)", "directional_blur", "Directional Blur Impacts", FI),
+        ("렌즈 흐림 (Lens Blur)", "lens_blur", "Lens Blur Impacts", FI),
+        ("회전 흐림 (Radial Blur)", "radial_blur", "Radial Blur Impacts", FI),
+        ("확대 흐림 (Zoom Blur)", "zoom_blur", "Zoom Blur Impacts", FI),
+    ]),
+    ("트랜스포머", [
+        ("3D 롤 (3D Roll)", "3d_roll", "3D Roll Impacts", FI),
+        ("3D 스핀 (3D Spin)", "3d_spin", "3D Spin Impacts", FI),
+        ("필름 롤 (Film Roll)", "film_roll", "Film Roll Impacts", FI),
+        ("루버 (Louver)", "louver", "Louver Impacts", FI),
+        ("거울 (Mirror)", "mirror", "Mirror Impacts", FI),
+        ("페이지 벗기기 임팩트 (Page Peel)", "page_peel_fi", "Page Peel Impacts", FI),
+        ("패널 와이프 (Panel Wipe)", "panel_wipe", "Panel Wipe Impacts", FI),
+        ("고원 와이프 (Plateau Wipe)", "plateau_wipe", "Plateau Wipe Impacts", FI),
+        ("조각 (Slice)", "slice", "Slice Impacts", FI),
+        ("늘이기 와이프 (Stretch Wipe)", "stretch_wipe", "Stretch Wipe Impacts", FI),
+        ("물결 (Wave)", "wave", "Wave Impacts", FI),
+        ("늘이기 (Stretch)", "stretch", "Stretch Impacts", FI),
+        ("굴리기 (Roll)", "roll", "Roll Impacts", FI),
+        ("모자이크 (Mosaic)", "mosaic", "Mosaic Impacts", FI),
+        ("프레임 (Frame)", "frame_impacts", "Frame Impacts", FI),
+    ]),
+    ("확대·페이지 (기본)", [
+        ("확대 디졸브", "zoom", "Cross Zoom", "Zoom"),
+        ("원형 열기 (아이리스)", "iris", "Iris Round", "Iris"),
+        ("사각형 열기 (아이리스)", "iris_box", "Iris Box", "Iris"),
+        ("다이아몬드 열기 (아이리스)", "iris_diamond", "Iris Diamond", "Iris"),
+        ("십자 열기 (아이리스)", "iris_cross", "Iris Cross", "Iris"),
+        ("페이지 벗기기", "page_peel", "Page Peel", "Page Peel"),
+        ("페이지 넘기기", "page_turn", "Page Turn", "Page Peel"),
+        ("컷 (효과 없음)", "cut", None, None),
+    ]),
+]
+TRANSITIONS = {name: code for _, items in FX_CATEGORIES for name, code, _, _ in items}
+PREMIERE_FX = {code: (pn, pn, pc) for _, items in FX_CATEGORIES for _, code, pn, pc in items if pn}
 RANDOM_FX = "섞어서 (무작위)"
-PREMIERE_FX = {          # (name, effectid, category) — 프리미어 '효과' 패널의 기본 비디오 전환
-    "fade": ("Cross Dissolve", "Cross Dissolve", "Dissolve"),
-    "dip_black": ("Dip to Black", "Dip to Black", "Dissolve"),
-    "dip_white": ("Dip to White", "Dip to White", "Dissolve"),
-    "push": ("Push", "Push", "Slide"),
-    "slide": ("Slide", "Slide", "Slide"),
-    "wipe": ("Wipe", "Wipe", "Wipe"),
-    "iris": ("Iris Round", "Iris Round", "Iris"),
-    "zoom": ("Cross Zoom", "Cross Zoom", "Zoom"),
-}
+# '섞어서'는 너무 요란하지 않은 것들 중에서만 고름
+RANDOM_POOL = ["fade", "film", "dip_black", "push", "slide", "wipe", "gradient_wipe", "iris", "iris_box",
+               "barn_doors", "clock_wipe", "zoom", "dissolve_impacts", "blur_dissolve", "light_leak", "soft_wipe"]
 
 
 def assign_fx(clips):
     """클립마다 등장(fx_in)·퇴장(fx_out) 효과를 정함. 무작위는 같은 구성이면 항상 같은 결과."""
     import random
     rnd = random.Random(7)
-    pool = [v for v in TRANSITIONS.values() if v != "cut"]
 
     def pick(name):
-        return rnd.choice(pool) if name == RANDOM_FX else TRANSITIONS.get(name, "fade")
+        return rnd.choice(RANDOM_POOL) if name == RANDOM_FX else TRANSITIONS.get(name, "fade")
     starts = {}
     for c in clips:
         if c["kind"] == "overlay":                 # 자막은 항상 페이드, 레터박스는 효과 없음
@@ -1194,9 +1394,137 @@ def _zoomed(src, scale):
     return np.asarray(Image.fromarray(crop.astype(np.uint8)).resize((w, h), Image.BILINEAR), np.float32)
 
 
+_FX_FIELD = {}
+
+
+def _field(kind, h, w):
+    """모양 효과용 '언제 열리는지' 지도(0~1, 작을수록 먼저 보임). 크기마다 한 번만 계산."""
+    key = (kind, h, w)
+    if key in _FX_FIELD:
+        return _FX_FIELD[key]
+    yy, xx = np.mgrid[:h, :w].astype(np.float32)
+    nx, ny = (xx + 0.5) / w, (yy + 0.5) / h            # 0~1
+    cx, cy = nx - 0.5, (ny - 0.5) * h / w               # 가운데 기준 (가로 비율 맞춤)
+    rng = np.random.RandomState(11)
+
+    def cells(n_x):
+        n_y = max(1, int(round(n_x * h / w)))
+        return np.minimum((nx * n_x).astype(int), n_x - 1), np.minimum((ny * n_y).astype(int), n_y - 1), n_x, n_y
+    if kind == "iris":
+        f = np.hypot(cx, cy) / math.hypot(0.5, 0.5 * h / w)
+    elif kind == "iris_box":
+        f = np.maximum(np.abs(nx - 0.5), np.abs(ny - 0.5)) * 2
+    elif kind == "iris_diamond":
+        f = (np.abs(nx - 0.5) + np.abs(ny - 0.5))
+    elif kind == "iris_cross":
+        f = np.minimum(np.abs(nx - 0.5), np.abs(ny - 0.5)) * 2
+    elif kind == "wipe":
+        f = nx
+    elif kind == "gradient_wipe":
+        f = (nx * 0.8 + ny * 0.2)
+    elif kind == "band_wipe":
+        band = (ny * 6).astype(int) % 2
+        f = np.where(band == 0, nx, 1 - nx)
+    elif kind == "barn_doors":
+        f = np.abs(nx - 0.5) * 2
+    elif kind == "clock_wipe":
+        f = (np.arctan2(cx, -cy) / (2 * math.pi)) % 1.0
+    elif kind == "radial_wipe":
+        f = np.arctan2(ny, nx) / (math.pi / 2)
+    elif kind == "wedge_wipe":
+        f = np.abs(np.arctan2(cx, -cy)) / math.pi
+    elif kind == "pinwheel":
+        f = ((np.arctan2(cy, cx) / (2 * math.pi)) * 8) % 1.0
+    elif kind == "page":
+        f = (nx + ny) / 2
+    elif kind == "inset":
+        f = np.maximum(nx, ny)
+    elif kind == "venetian":
+        f = (ny * 10) % 1.0
+    elif kind in ("checker_wipe", "checkerboard"):
+        ix, iy, n_x, n_y = cells(8)
+        odd = (ix + iy) % 2
+        if kind == "checker_wipe":          # 칸마다 왼→오 와이프, 홀짝 칸이 반 박자 차이
+            fx_ = (nx * n_x) % 1.0
+            f = (fx_ + odd) / 2
+        else:                               # 칸이 위→아래로 채워짐, 홀짝 칸 번갈아
+            fy_ = (ny * n_y) % 1.0
+            f = (fy_ + odd) / 2
+    elif kind == "random_blocks":
+        ix, iy, n_x, n_y = cells(16)
+        f = rng.rand(n_y, n_x)[iy, ix]
+    elif kind == "random_wipe":
+        ix, iy, n_x, n_y = cells(16)
+        f = (iy / n_y) * 0.6 + rng.rand(n_y, n_x)[iy, ix] * 0.4
+    elif kind in ("spiral_boxes", "zigzag"):
+        ix, iy, n_x, n_y = cells(8)
+        order = np.zeros((n_y, n_x))
+        if kind == "zigzag":
+            k = 0
+            for r in range(n_y):
+                for c in (range(n_x) if r % 2 == 0 else range(n_x - 1, -1, -1)):
+                    order[r, c] = k
+                    k += 1
+        else:                               # 바깥 테두리부터 시계 방향으로 안쪽까지
+            t, b, l, r_, k = 0, n_y - 1, 0, n_x - 1, 0
+            while t <= b and l <= r_:
+                for c in range(l, r_ + 1):
+                    order[t, c] = k; k += 1
+                for r in range(t + 1, b + 1):
+                    order[r, r_] = k; k += 1
+                if t < b:
+                    for c in range(r_ - 1, l - 1, -1):
+                        order[b, c] = k; k += 1
+                if l < r_:
+                    for r in range(b - 1, t, -1):
+                        order[r, l] = k; k += 1
+                t, b, l, r_ = t + 1, b - 1, l + 1, r_ - 1
+        f = order[iy, ix] / max(1, n_x * n_y - 1)
+    elif kind == "paint_splatter":          # 물감 방울이 여기저기서 번지는 모양
+        f = np.ones((h, w), np.float32)
+        for _ in range(26):
+            bx, by, rad, t0 = rng.rand(), rng.rand() * h / w, 0.12 + rng.rand() * 0.25, rng.rand() * 0.6
+            d = np.hypot(nx - bx, (ny * h / w) - by) / rad
+            wob = 1 + 0.25 * np.sin(np.arctan2(ny * h / w - by, nx - bx) * (5 + _ % 4) + _)
+            f = np.minimum(f, t0 + (1 - t0) * np.clip(d * wob, 0, 1))
+    else:
+        f = nx
+    f = np.clip(f.astype(np.float32), 0, 1)
+    _FX_FIELD[key] = f
+    return f
+
+
+def _reveal(region, src, f, p, soft=0.04):
+    """f(지도)에서 p보다 작은 곳부터 src가 보이게. soft: 경계 부드러움."""
+    if soft:
+        m = np.clip((p * (1 + soft) - f) / soft, 0, 1)[..., None]
+        region[:] = region * (1 - m) + src * m
+    else:
+        m = f < p
+        region[m] = src[m]
+
+
+def _shift(region, src, dx, dy):
+    """src를 (dx, dy)만큼 옮겨 region 위에 그림 (화면 밖은 버림)."""
+    h, w = region.shape[:2]
+    dx, dy = int(round(dx)), int(round(dy))
+    x0, x1 = max(0, dx), min(w, w + dx)
+    y0, y1 = max(0, dy), min(h, h + dy)
+    if x1 > x0 and y1 > y0:
+        region[y0:y1, x0:x1] = src[y0 - dy:y1 - dy, x0 - dx:x1 - dx]
+
+
+_BASIC_FX = {"fade", "film", "additive", "nonadd", "dip_black", "dip_white", "zoom", "push", "slide", "band_slide",
+             "center_split", "split", "page_peel", "page_turn", "iris", "iris_box", "iris_diamond", "iris_cross",
+             "wipe", "gradient_wipe", "band_wipe", "barn_doors", "clock_wipe", "radial_wipe", "wedge_wipe", "pinwheel",
+             "inset", "venetian", "checker_wipe", "checkerboard", "random_blocks", "random_wipe", "spiral_boxes",
+             "zigzag", "paint_splatter", "cut"}
+
+
 def apply_fx(region, src, fx, p, entering):
     """region(캔버스의 칸 부분)에 src를 효과 fx로 그림. p: 0=안 보임 → 1=다 보임.
-    entering=True면 들어오는 중, False면 나가는 중 (p가 1→0으로 줄어듦)."""
+    entering=True면 들어오는 중, False면 나가는 중 (p가 1→0으로 줄어듦).
+    나갈 때는 같은 무늬로 검은 화면이 덮듯이(들어올 때의 반대 방향이 아니라 같은 방향으로) 사라짐."""
     h, w = region.shape[:2]
     if fx == "cut" or p >= 1:
         if fx == "cut" and p <= 0:
@@ -1204,6 +1532,8 @@ def apply_fx(region, src, fx, p, entering):
         region[:] = src
         return
     if p <= 0:
+        return
+    if fx not in _BASIC_FX and apply_fx2(region, src, fx, p, entering):
         return
     if fx in ("dip_black", "dip_white"):
         col = 0.0 if fx == "dip_black" else 255.0
@@ -1214,35 +1544,695 @@ def apply_fx(region, src, fx, p, entering):
             b = p * 2 - 1
             region[:] = col * (1 - b) + src * b
         return
-    if fx == "wipe":                       # 왼쪽 → 오른쪽으로 닦아 내듯
-        e = int(round(_smooth(p) * w))
-        if entering:
-            region[:, :e] = src[:, :e]
-        else:
-            region[:, w - e:] = src[:, w - e:]
+    if fx == "film":                       # 필름 디졸브: 빛 기준(감마)으로 섞어 더 자연스럽게
+        a = (np.clip(region, 0, 255) / 255.0) ** 2.2
+        b = (np.clip(src, 0, 255) / 255.0) ** 2.2
+        region[:] = ((a * (1 - p) + b * p) ** (1 / 2.2)) * 255
         return
-    if fx in ("push", "slide"):            # 오른쪽에서 들어와 왼쪽으로 나감
-        off = int(round((1 - _smooth(p)) * w))
-        if entering:
-            if off < w:
-                region[:, off:] = src[:, :w - off]
-        else:
-            if off < w:
-                region[:, :w - off] = src[:, off:]
+    if fx == "additive":                   # 가산 디졸브: 두 화면을 더해 가운데가 밝아짐
+        region[:] = np.clip(region * min(1.0, 2 * (1 - p)) + src * min(1.0, 2 * p), 0, 255)
         return
-    if fx == "iris":                       # 가운데에서 원이 열림/닫힘
-        yy, xx = np.ogrid[:h, :w]
-        r = _smooth(p) * math.hypot(w, h) / 2
-        m = ((xx - w / 2) ** 2 + (yy - h / 2) ** 2) <= r * r
-        region[m] = src[m]
+    if fx == "nonadd":                     # 비가산 디졸브: 밝은 부분부터 먼저 나타남
+        lum = src.mean(axis=2, keepdims=True) / 255.0
+        m = np.clip((p * 1.6 - (1 - lum) * 0.6), 0, 1)
+        region[:] = region * (1 - m) + src * m
         return
     if fx == "zoom":                       # 살짝 크게 시작해 제자리로 + 디졸브
         img = _zoomed(src, 1 + 0.25 * (1 - _smooth(p)))
         region *= (1 - p)
         region += img * p
         return
+    sp = _smooth(p)
+    if fx in ("push", "slide", "band_slide", "center_split", "split"):
+        if entering:
+            prev = region.copy()
+            out = 1 - sp                   # 남은 이동 거리 비율
+        else:
+            out = -(1 - sp)                # 나갈 때는 같은 방향(왼쪽)으로 빠져나감
+            prev = region.copy()
+        if fx in ("push", "slide"):        # 오른쪽에서 들어와 왼쪽으로
+            _shift(region, src, out * w, 0)
+            if fx == "push" and entering:  # 밀기: 앞 화면도 같이 밀려 나감
+                tmp = region.copy()
+                region[:] = 0
+                _shift(region, prev, (out - 1) * w, 0)
+                m = np.zeros((h, w), bool)
+                x0 = int(round(max(0, out * w)))
+                m[:, x0:] = True
+                region[m] = tmp[m]
+        elif fx == "band_slide":           # 띠마다 좌우 번갈아 미끄러져 들어옴
+            nb = 6
+            for b in range(nb):
+                y0, y1 = b * h // nb, (b + 1) * h // nb
+                d = out * w * (1 if b % 2 == 0 else -1)
+                _shift(region[y0:y1], src[y0:y1], d, 0)
+        elif fx == "split":                # 왼쪽 반, 오른쪽 반이 양옆에서 들어옴
+            hw = w // 2
+            _shift(region[:, :hw], src[:, :hw], -abs(out) * hw, 0)
+            _shift(region[:, hw:], src[:, hw:], abs(out) * (w - hw), 0)
+        else:                              # 가운데 분할: 네 조각이 모서리에서 모임
+            hw, hh = w // 2, h // 2
+            a = abs(out)
+            _shift(region[:hh, :hw], src[:hh, :hw], -a * hw, -a * hh)
+            _shift(region[:hh, hw:], src[:hh, hw:], a * (w - hw), -a * hh)
+            _shift(region[hh:, :hw], src[hh:, :hw], -a * hw, a * (h - hh))
+            _shift(region[hh:, hw:], src[hh:, hw:], a * (w - hw), a * (h - hh))
+        return
+    if fx in ("page_peel", "page_turn"):   # 대각선으로 종이가 넘어가는 모양 (넘어가는 선에 그림자/빛)
+        diag = _field("page", h, w)
+        if entering:
+            edge = 1 - sp                  # 오른쪽 아래부터 새 화면
+            m = diag >= edge
+        else:
+            edge = sp                      # 같은 방향으로 검게 덮임
+            m = diag < edge
+        region[m] = src[m]
+        band = np.abs(diag - edge) < 0.03
+        if fx == "page_peel":
+            region[band] *= 0.45
+        else:
+            region[band] = region[band] * 0.5 + 127
+        return
+    if fx in ("iris", "iris_box", "iris_diamond", "iris_cross", "wipe", "gradient_wipe", "band_wipe", "barn_doors",
+              "clock_wipe", "radial_wipe", "wedge_wipe", "pinwheel", "inset", "venetian", "checker_wipe",
+              "checkerboard", "random_blocks", "random_wipe", "spiral_boxes", "zigzag", "paint_splatter"):
+        f = _field(fx, h, w)
+        soft = 0.25 if fx == "gradient_wipe" else 0.0 if fx in ("random_blocks", "random_wipe", "spiral_boxes",
+                                                                "zigzag", "checkerboard", "checker_wipe") else 0.02
+        if entering:
+            _reveal(region, src, f, sp, soft)
+        else:                              # 같은 무늬로 검게 덮임: 아직 덮이지 않은 곳만 src
+            tmp = region.copy()
+            region[:] = src
+            _reveal(region, tmp, f, 1 - sp, soft)
+        return
     region *= (1 - p)                      # fade (디졸브)
     region += src * p
+
+
+# ---------------- 프리미어 최신 전환 (Film Impact 계열) 따라 만들기 ----------------
+# 미리보기·완성 MP4에서는 아래 함수로 비슷한 모양을 직접 그림. XML에는 프리미어 이름으로 들어감.
+def _u8(a):
+    return np.clip(a, 0, 255)
+
+
+def _ease_out_back(p, s=1.7):
+    p = min(max(p, 0.0), 1.0) - 1
+    return 1 + p * p * ((s + 1) * p + s)
+
+
+def _spring(p):
+    p = min(max(p, 0.0), 1.0)
+    return 1 - math.exp(-6 * p) * math.cos(10 * p)
+
+
+def _rnd(seed):
+    return np.random.RandomState(int(seed) % (2 ** 31))
+
+
+def _blur(img, r):
+    """가우시안 흐림 (크면 작게 줄여서 흐린 뒤 키움 → 빠름)."""
+    if r < 0.6:
+        return img
+    h, w = img.shape[:2]
+    f = 1
+    while r / f > 12 and min(h, w) / (f * 2) > 16:
+        f *= 2
+    small = cv2.resize(img, (max(1, w // f), max(1, h // f)), interpolation=cv2.INTER_AREA) if f > 1 else img
+    k = int(r / f) * 2 + 1
+    small = cv2.GaussianBlur(small, (k, k), 0)
+    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR) if f > 1 else small
+
+
+def _dir_blur(img, length, angle=0.0):
+    """한 방향으로 번지는 흐림 (움직임 흐림)."""
+    n = int(length)
+    if n < 2:
+        return img
+    h, w = img.shape[:2]
+    f = max(1, n // 24)
+    small = cv2.resize(img, (max(1, w // f), max(1, h // f)), interpolation=cv2.INTER_AREA) if f > 1 else img
+    n2 = max(2, n // f)
+    k = np.zeros((n2, n2), np.float32)
+    c = n2 // 2
+    dx, dy = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+    for i in range(n2):
+        t = i - c
+        k[int(round(c + t * dy)) % n2, int(round(c + t * dx)) % n2] = 1
+    k /= k.sum()
+    out = cv2.filter2D(small, -1, k)
+    return cv2.resize(out, (w, h), interpolation=cv2.INTER_LINEAR) if f > 1 else out
+
+
+def _zoom_blur(img, amount):
+    """가운데로 빨려 들어가는 듯한 흐림."""
+    if amount < 0.01:
+        return img
+    acc = img.astype(np.float32).copy()
+    n = 6
+    for i in range(1, n):
+        acc += _zoomed(img, 1 + amount * i / n)
+    return acc / n
+
+
+def _spin_blur(img, deg):
+    if abs(deg) < 0.5:
+        return img
+    h, w = img.shape[:2]
+    acc = img.astype(np.float32).copy()
+    n = max(6, min(16, int(abs(deg) / 2.5)))
+    for i in range(1, n):
+        M = cv2.getRotationMatrix2D((w / 2, h / 2), deg * i / n, 1.0)
+        acc += cv2.warpAffine(img, M, (w, h), borderMode=cv2.BORDER_REFLECT)
+    return acc / n
+
+
+def _affine(img, angle=0.0, scale=1.0, dx=0.0, dy=0.0, sx=None, sy=None, border=cv2.BORDER_CONSTANT if cv2 else 0):
+    h, w = img.shape[:2]
+    sx = scale if sx is None else sx
+    sy = scale if sy is None else sy
+    a = math.radians(angle)
+    ca, sa = math.cos(a), math.sin(a)
+    M = np.float32([[ca * sx, -sa * sy, 0], [sa * sx, ca * sy, 0]])
+    M[0, 2] = w / 2 - (M[0, 0] * w / 2 + M[0, 1] * h / 2) + dx
+    M[1, 2] = h / 2 - (M[1, 0] * w / 2 + M[1, 1] * h / 2) + dy
+    return cv2.warpAffine(img, M, (w, h), borderMode=border)
+
+
+def _persp(img, quad):
+    """사각형 네 꼭짓점(왼위, 오위, 오아래, 왼아래)으로 그림을 비틀어 놓음 (3D 회전 흉내). 바깥은 검정."""
+    h, w = img.shape[:2]
+    src = np.float32([[0, 0], [w, 0], [w, h], [0, h]])
+    M = cv2.getPerspectiveTransform(src, np.float32(quad))
+    out = cv2.warpPerspective(img, M, (w, h), borderMode=cv2.BORDER_CONSTANT)
+    m = cv2.warpPerspective(np.ones((h, w), np.float32), M, (w, h), borderMode=cv2.BORDER_CONSTANT)
+    return out, m
+
+
+def _over(region, img, m):
+    m = m[..., None] if m.ndim == 2 else m
+    region[:] = region * (1 - m) + img * m
+
+
+def _rot_y(img, deg, depth=0.35):
+    """세로축으로 deg도 돌린 모양 (0=정면, 90=옆으로 다 돌아감)."""
+    h, w = img.shape[:2]
+    c = math.cos(math.radians(deg))
+    s = math.sin(math.radians(deg))
+    half = abs(c) * w / 2
+    near = h * depth * s / 2
+    xl, xr = w / 2 - half, w / 2 + half
+    if c < 0:
+        xl, xr = xr, xl
+    return _persp(img, [[xl, -near], [xr, near], [xr, h - near], [xl, h + near]])
+
+
+def _rot_x(img, deg, depth=0.35):
+    h, w = img.shape[:2]
+    c = math.cos(math.radians(deg))
+    s = math.sin(math.radians(deg))
+    half = abs(c) * h / 2
+    near = w * depth * s / 2
+    yt, yb = h / 2 - half, h / 2 + half
+    if c < 0:
+        yt, yb = yb, yt
+    return _persp(img, [[-near, yt], [w + near, yt], [w - near, yb], [near, yb]])
+
+
+_NOISE = {}
+
+
+def _noise(h, w, scale=8, seed=3):
+    """부드러운 얼룩 무늬 (0~1)."""
+    key = (h, w, scale, seed)
+    if key not in _NOISE:
+        r = _rnd(seed)
+        acc = np.zeros((h, w), np.float32)
+        amp, tot = 1.0, 0.0
+        for o in range(4):
+            gh, gw = max(2, int(h / max(1, h) * scale * 2 ** o * h / w) + 2), max(2, scale * 2 ** o + 2)
+            g = r.rand(gh, gw).astype(np.float32)
+            acc += cv2.resize(g, (w, h), interpolation=cv2.INTER_CUBIC) * amp
+            tot += amp
+            amp *= 0.5
+        acc /= tot
+        acc = (acc - acc.min()) / (acc.max() - acc.min() + 1e-6)
+        _NOISE[key] = acc
+    return _NOISE[key]
+
+
+def _remap(img, dx, dy):
+    h, w = img.shape[:2]
+    yy, xx = np.mgrid[:h, :w].astype(np.float32)
+    return cv2.remap(img, xx + dx.astype(np.float32), yy + dy.astype(np.float32), cv2.INTER_LINEAR,
+                     borderMode=cv2.BORDER_REFLECT)
+
+
+def _distort_swap(region, src, p, fn):
+    """앞 화면은 점점 일그러지며 사라지고, 새 화면은 일그러진 상태에서 제자리로 (가운데에서 바뀜)."""
+    if p < 0.5:
+        a = p * 2
+        region[:] = fn(region, a, 0)
+        m = _smooth(max(0.0, (p - 0.35) / 0.15))
+        if m > 0:
+            region[:] = region * (1 - m) + fn(src, 1.0, 1) * m
+    else:
+        b = (1 - p) * 2
+        region[:] = fn(src, b, 1)
+
+
+def _fx_earthquake(img, a, k):
+    r = _rnd(a * 997 + k * 13)
+    h, w = img.shape[:2]
+    amp = a * 0.08
+    out = _affine(img, angle=(r.rand() - 0.5) * 6 * a, scale=1 + a * 0.12,
+                  dx=(r.rand() - 0.5) * 2 * amp * w, dy=(r.rand() - 0.5) * 2 * amp * h, border=cv2.BORDER_REFLECT)
+    return _dir_blur(out, a * w * 0.04, r.rand() * 180)
+
+
+def _fx_flicker(img, a, k):
+    r = _rnd(a * 733 + k)
+    g = 1 + (r.rand() - 0.5) * 2.4 * a
+    if r.rand() < a * 0.35:
+        g *= 0.15
+    return _u8(img * g + (r.rand() * 60 * a))
+
+
+def _fx_glass(img, a, k):
+    h, w = img.shape[:2]
+    n = _noise(h, w, 10, 5)
+    gy, gx = np.gradient(n)
+    s = a * w * 1.2
+    return _blur(_remap(img, gx * s, gy * s), a * 3)
+
+
+def _fx_glitch(img, a, k):
+    h, w = img.shape[:2]
+    r = _rnd(a * 4211 + k * 7)
+    out = img.copy()
+    bands = int(4 + a * 14)
+    for _ in range(bands):
+        y0 = r.randint(0, h)
+        bh = max(1, int(r.rand() * h * 0.08))
+        sh = int((r.rand() - 0.5) * w * 0.3 * a)
+        out[y0:y0 + bh] = np.roll(out[y0:y0 + bh], sh, axis=1)
+    d = int(a * w * 0.02) + 1
+    out[..., 0] = np.roll(out[..., 0], d, axis=1)
+    out[..., 2] = np.roll(out[..., 2], -d, axis=1)
+    return out
+
+
+def _fx_kaleido(img, a, k):
+    h, w = img.shape[:2]
+    z = _zoomed(img, 1 + a * 1.2)
+    out = z.copy()
+    hw, hh = w // 2, h // 2
+    q = z[:hh, :hw]
+    blend = _smooth(a * 1.4)
+    k4 = np.vstack([np.hstack([q, q[:, ::-1]]), np.hstack([q[::-1], q[::-1, ::-1]])])
+    k4 = cv2.resize(k4, (w, h))
+    out = z * (1 - blend) + k4 * blend
+    return _spin_blur(out, a * 25)
+
+
+def _fx_liquid(img, a, k):
+    h, w = img.shape[:2]
+    yy, xx = np.mgrid[:h, :w].astype(np.float32)
+    ph = a * 6 + k * 2
+    dx = np.sin(yy / h * 9 + ph) * w * 0.05 * a + (_noise(h, w, 6, 9) - 0.5) * w * 0.15 * a
+    dy = np.cos(xx / w * 7 + ph) * h * 0.05 * a
+    return _remap(img, dx, dy)
+
+
+def _fx_vhs(img, a, k):
+    h, w = img.shape[:2]
+    r = _rnd(a * 1913 + k * 3)
+    out = img.copy()
+    d = int(a * w * 0.025) + 1
+    out[..., 0] = np.roll(img[..., 0], d, axis=1)
+    out[..., 2] = np.roll(img[..., 2], -d // 2, axis=1)
+    jit = (r.rand(h) - 0.5) * w * 0.03 * a
+    rows = np.arange(h)
+    for y0 in range(0, h, max(1, h // 40)):
+        out[y0:y0 + h // 40] = np.roll(out[y0:y0 + h // 40], int(jit[y0]), axis=1)
+    out = out * (1 - 0.25 * a * ((rows % 4) < 2)[:, None, None])
+    out = out + (r.rand(h, w, 1) - 0.5) * 90 * a
+    return _u8(_blur(out, a * 1.5))
+
+
+def _fx_chaos(img, a, k):
+    return _fx_glitch(_fx_earthquake(_zoomed(img, 1 + a * 0.4), a, k), a * 0.8, k)
+
+
+def _fx_mosaic(img, a, k):
+    h, w = img.shape[:2]
+    bs = max(1, int(1 + a * w / 14))
+    small = cv2.resize(img, (max(1, w // bs), max(1, h // bs)), interpolation=cv2.INTER_AREA)
+    return cv2.resize(small, (w, h), interpolation=cv2.INTER_NEAREST)
+
+
+def _fx_roll(img, a, k):
+    out = _affine(img, angle=a * 90 * (1 if k else -1), scale=1 + a * 0.6, border=cv2.BORDER_REFLECT)
+    return _spin_blur(out, a * 20)
+
+
+def _fx_stretch(img, a, k):
+    return _dir_blur(_affine(img, sx=1 + a * 3, sy=1, border=cv2.BORDER_REFLECT), a * img.shape[1] * 0.1)
+
+
+def _fx_blurdis(img, a, k):
+    return _blur(img, a * img.shape[1] * 0.04)
+
+
+def _fx_dirblur(img, a, k):
+    return _dir_blur(img, a * img.shape[1] * 0.25, 0)
+
+
+def _fx_radblur(img, a, k):
+    return _spin_blur(img, a * 40 * (1 if k else -1))
+
+
+def _fx_zoomblur(img, a, k):
+    return _zoom_blur(_zoomed(img, 1 + a * 0.5 if k else 1 + a * 0.1), a * 0.7)
+
+
+def _fx_lensblur(img, a, k):
+    out = _blur(img, a * img.shape[1] * 0.05)
+    return _u8(out * (1 + 0.15 * a))
+
+
+def _fx_glow(img, a, k):
+    b = _blur(img, img.shape[1] * 0.03 * (0.3 + a))
+    return _u8(img * (1 - 0.3 * a) + b * (0.9 * a) + 200 * a * a)
+
+
+def _fx_solarize(img, a, k):
+    th = 255 * (1 - 0.55 * a)
+    sol = np.where(img > th, 255 - img, img)
+    return img * (1 - a) + sol * a
+
+
+def _fx_phosphor(img, a, k):
+    g = _blur(img, img.shape[1] * 0.02 * (0.5 + a))
+    tint = np.float32([0.8, 1.2, 0.9]).reshape(1, 1, 3)
+    return _u8(img * (1 - 0.5 * a) + g * tint * a * 1.1 + 40 * a)
+
+
+_DIST = {"earthquake": _fx_earthquake, "flicker": _fx_flicker, "glass": _fx_glass, "glitch": _fx_glitch,
+         "kaleidoscope": _fx_kaleido, "liquid": _fx_liquid, "vhs": _fx_vhs, "chaos": _fx_chaos,
+         "mosaic": _fx_mosaic, "roll": _fx_roll, "stretch": _fx_stretch, "blur_dissolve": _fx_blurdis,
+         "directional_blur": _fx_dirblur, "radial_blur": _fx_radblur, "zoom_blur": _fx_zoomblur,
+         "lens_blur": _fx_lensblur, "glow": _fx_glow, "solarize": _fx_solarize, "phosphor": _fx_phosphor}
+
+
+def _light(h, w, kind, p):
+    """빛 무늬 (0~1, 더해 줄 밝기). kind: leak/chroma/sweep/flare/ray/stripe"""
+    yy, xx = np.mgrid[:h, :w].astype(np.float32)
+    nx, ny = xx / w, yy / h
+    if kind in ("leak", "chroma"):
+        cx = -0.3 + 1.6 * p
+        d = np.hypot((nx - cx) * 1.2, (ny - 0.3) * 0.9)
+        m = np.clip(1 - d / 0.9, 0, 1) ** 1.5
+        col = np.float32([255, 170, 90]) if kind == "leak" else None
+        if col is None:
+            hue = (nx * 2 + ny + p * 2) % 1.0
+            col = np.stack([0.5 + 0.5 * np.cos(2 * math.pi * (hue + s)) for s in (0, 1 / 3, 2 / 3)], -1) * 255
+            return m[..., None] * col
+        return m[..., None] * col.reshape(1, 1, 3)
+    if kind == "sweep":
+        pos = -0.4 + 1.8 * p
+        d = np.abs((nx + ny * 0.5) / 1.5 - pos)
+        return (np.clip(1 - d / 0.12, 0, 1) ** 2)[..., None] * 255
+    if kind == "flare":
+        cx, cy = 0.15 + 0.7 * p, 0.35
+        d = np.hypot((nx - cx) * w / h, ny - cy)
+        core_ = np.clip(1 - d / 0.25, 0, 1) ** 2
+        streak = np.clip(1 - np.abs(ny - cy) / 0.015, 0, 1) * np.clip(1 - np.abs(nx - cx) / 0.6, 0, 1)
+        return (core_ + streak * 0.8)[..., None] * np.float32([255, 230, 200]).reshape(1, 1, 3)
+    if kind == "ray":
+        ang = np.arctan2(ny - 0.5, (nx - 0.5) * w / h)
+        rays = (np.sin(ang * 14 + p * 3) * 0.5 + 0.5) ** 6
+        d = np.hypot((nx - 0.5) * w / h, ny - 0.5)
+        return (rays * np.clip(1 - d / 1.2, 0, 1) + np.clip(1 - d / 0.3, 0, 1))[..., None] * 255
+    if kind == "stripe":
+        bands = (np.sin((nx * 3 + ny * 0.5 - p * 2) * 2 * math.pi * 3) * 0.5 + 0.5) ** 8
+        return bands[..., None] * 150
+    return np.zeros((h, w, 1), np.float32)
+
+
+def apply_fx2(region, src, fx, p, entering):
+    """프리미어 최신 전환을 흉내. 처리했으면 True."""
+    if cv2 is None:
+        return False
+    h, w = region.shape[:2]
+    sp = _smooth(p)
+    k = 1 if entering else 0
+    if fx in _DIST:
+        fn = _DIST[fx]
+        _distort_swap(region, src, p, fn)
+        return True
+    if fx == "tv_power":                   # TV 켜지듯: 가로선 → 세로로 펴짐
+        a = min(1.0, p * 2.2)
+        b = max(0.0, (p - 0.35) / 0.65)
+        sx = max(0.01, _smooth(a))
+        sy = max(0.006, _smooth(b) ** 1.3)
+        img = _affine(src, sx=sx, sy=sy)
+        m = _affine(np.ones((h, w), np.float32), sx=sx, sy=sy)
+        bright = (1 - b) * 180
+        region[:] = region * 0 + _u8(img + bright) * m[..., None]
+        return True
+    if fx in ("dissolve_impacts", "flash", "blur_to_color", "luma_fade"):
+        if fx == "dissolve_impacts":
+            e = _smooth(sp)
+            region[:] = _u8(region * (1 - e) + src * e + 25 * math.sin(math.pi * p))
+        elif fx == "flash":
+            fl = math.exp(-((p - 0.5) / 0.12) ** 2)
+            base = region * (1 - sp) + src * sp if p > 0.5 else region
+            if p > 0.5:
+                base = src * min(1.0, (p - 0.4) * 3) + region * max(0.0, 1 - (p - 0.4) * 3)
+            region[:] = _u8(base + 255 * fl)
+        elif fx == "blur_to_color":
+            col = np.float32([255, 245, 235]).reshape(1, 1, 3)
+            if p < 0.5:
+                a = p * 2
+                region[:] = _blur(region, a * w * 0.04) * (1 - a) + col * a
+            else:
+                b = (1 - p) * 2
+                region[:] = _blur(src, b * w * 0.04) * (1 - b) + col * b
+        else:
+            lum = cv2.cvtColor(_u8(src).astype(np.uint8), cv2.COLOR_RGB2GRAY).astype(np.float32) / 255
+            _reveal(region, src, 1 - lum, sp, 0.15)
+        return True
+    if fx in ("burn_alpha", "burn_chroma", "grunge"):
+        n = _noise(h, w, 7, 21 if fx != "grunge" else 33)
+        if fx == "grunge":
+            n = np.clip(n * 0.7 + _rnd(5).rand(h, w).astype(np.float32) * 0.3, 0, 1)
+        q = sp if entering else 1 - sp
+        tmp = region.copy()
+        if entering:
+            _reveal(region, src, n, q * 1.05, 0.03)
+        else:
+            region[:] = src
+            _reveal(region, tmp, n, q * 1.05, 0.03)
+        edge = np.clip(1 - np.abs(n - q * 1.05) / 0.05, 0, 1)
+        if fx == "burn_alpha":
+            glow = edge[..., None] * np.float32([255, 140, 30]).reshape(1, 1, 3)
+        elif fx == "burn_chroma":
+            hue = (n * 3 + p) % 1.0
+            glow = edge[..., None] * np.stack([0.5 + 0.5 * np.cos(2 * math.pi * (hue + s)) for s in (0, 1 / 3, 2 / 3)], -1) * 255
+        else:
+            glow = edge[..., None] * 40
+        region[:] = _u8(region + glow)
+        return True
+    if fx in ("light_leak", "chroma_leak", "light_sweep", "flare", "ray", "stripe"):
+        kind = {"light_leak": "leak", "chroma_leak": "chroma", "light_sweep": "sweep"}.get(fx, fx)
+        lg = _light(h, w, kind, p)
+        peak = math.sin(math.pi * p)
+        mix = _smooth(min(1.0, max(0.0, (p - 0.3) / 0.4)))
+        base = region * (1 - mix) + src * mix
+        if fx == "ray":
+            base = _zoom_blur(base, 0.25 * peak)
+        region[:] = _u8(base + lg * peak * 1.2)
+        return True
+    if fx == "soft_wipe":                  # 아주 부드러운 경계로 닦임
+        if entering:
+            _reveal(region, src, _field("wipe", h, w), sp, 0.4)
+        else:
+            tmp = region.copy()
+            region[:] = src
+            _reveal(region, tmp, _field("wipe", h, w), 1 - sp, 0.4)
+        return True
+    if fx in ("linear_wipe", "neon_wipe", "star_wipe", "stretch_wipe"):
+        if fx == "star_wipe":
+            yy, xx = np.mgrid[:h, :w].astype(np.float32)
+            ang = np.arctan2(yy - h / 2, xx - w / 2) + math.pi / 2
+            r = np.hypot(xx - w / 2, yy - h / 2) / math.hypot(w / 2, h / 2)
+            star = 0.55 + 0.45 * np.cos(ang * 5)
+            f = np.clip(r / (0.45 + 0.55 * star) * 0.55, 0, 1)
+            soft = 0.02
+        else:
+            f = _field("gradient_wipe", h, w) if fx == "linear_wipe" else _field("wipe", h, w)
+            soft = 0.03
+        if fx == "stretch_wipe":           # 경계 근처가 늘어나며 닦임
+            e = sp
+            img = _affine(src, sx=1 + (1 - e) * 1.5, sy=1, dx=-(1 - e) * w * 0.4, border=cv2.BORDER_REFLECT)
+            src = _dir_blur(img, (1 - e) * w * 0.08)
+        if entering:
+            _reveal(region, src, f, sp, soft)
+        else:
+            tmp = region.copy()
+            region[:] = src
+            _reveal(region, tmp, f, 1 - sp, soft)
+        if fx == "neon_wipe":
+            q = sp if entering else 1 - sp
+            edge = np.clip(1 - np.abs(f - q) / 0.02, 0, 1)[..., None]
+            region[:] = _u8(region + edge * np.float32([120, 220, 255]).reshape(1, 1, 3) * 1.5)
+        return True
+    if fx in ("push_impacts", "travel_motion"):
+        off = (1 - sp) * w
+        img = _dir_blur(src, (1 - sp) * w * 0.15 * math.sin(math.pi * min(1, p * 1.2)))
+        if fx == "push_impacts" and entering:
+            prev = _dir_blur(region.copy(), (1 - sp) * w * 0.15)
+            region[:] = 0
+            _shift(region, prev, off - w, 0)
+        _shift(region, img, off if entering else -off, 0)
+        return True
+    if fx == "frame_impacts":
+        sc = 0.55 + 0.45 * sp
+        img = _affine(src, scale=sc)
+        m = _affine(np.ones((h, w), np.float32), scale=sc)
+        border = _affine(np.ones((h, w), np.float32), scale=min(1.0, sc + 0.03)) - m
+        region[:] = region * (1 - sp) * (1 - m[..., None])
+        _over(region, img, m)
+        region[:] = _u8(region + border[..., None] * 255 * (1 - sp))
+        return True
+    if fx in ("block_motion", "typewriter", "plateau_wipe", "shape_flow"):
+        n_x = 6 if fx == "block_motion" else 16 if fx == "typewriter" else 8
+        n_y = max(1, int(round(n_x * h / w)))
+        cw, ch = w / n_x, h / n_y
+        r = _rnd(7)
+        for iy in range(n_y):
+            for ix in range(n_x):
+                x0, x1, y0, y1 = int(ix * cw), int((ix + 1) * cw), int(iy * ch), int((iy + 1) * ch)
+                if fx == "typewriter":
+                    t0 = (iy * n_x + ix) / (n_x * n_y)
+                    q = 1.0 if sp >= t0 + 1 / (n_x * n_y) else 0.0
+                    if q:
+                        region[y0:y1, x0:x1] = src[y0:y1, x0:x1]
+                    continue
+                t0 = (ix + iy) / (n_x + n_y) * 0.6 if fx != "block_motion" else r.rand() * 0.5
+                q = _smooth((sp - t0) / 0.4)
+                if q <= 0:
+                    continue
+                if fx == "block_motion":       # 조각이 아래에서 올라옴
+                    tile = region[y0:y1, x0:x1]
+                    _shift(tile, src[y0:y1, x0:x1], 0, (1 - q) * (y1 - y0))
+                elif fx == "plateau_wipe":     # 칸이 가운데에서 커짐
+                    tile = region[y0:y1, x0:x1]
+                    th_, tw_ = y1 - y0, x1 - x0
+                    hh, hw = int(th_ * q / 2), int(tw_ * q / 2)
+                    cy, cx = th_ // 2, tw_ // 2
+                    tile[cy - hh:cy + hh, cx - hw:cx + hw] = src[y0:y1, x0:x1][cy - hh:cy + hh, cx - hw:cx + hw]
+                else:                          # 모양 흐름: 동그라미가 커짐
+                    tile = region[y0:y1, x0:x1]
+                    yy, xx = np.ogrid[:y1 - y0, :x1 - x0]
+                    rr = q * math.hypot(cw, ch) * 0.75
+                    mm = (xx - cw / 2) ** 2 + (yy - ch / 2) ** 2 <= rr * rr
+                    tile[mm] = src[y0:y1, x0:x1][mm]
+        return True
+    if fx in ("flip_motion", "3d_spin", "3d_roll", "fold_motion", "spin_motion", "pop_motion", "pull_motion",
+              "spring_motion", "film_roll", "louver", "mirror", "panel_wipe", "slice", "wave"):
+        if fx in ("flip_motion", "3d_spin"):
+            deg = (1 - sp) * (90 if fx == "flip_motion" else 180)
+            if fx == "3d_spin" and deg > 90:
+                prev = region.copy()
+                region[:] = 0
+                img, m = _rot_y(prev, 180 - deg)
+                _over(region, img, m)
+                return True
+            img, m = _rot_y(src, deg)
+            region[:] = region * (1 - sp)
+            _over(region, img, m)
+        elif fx == "3d_roll":
+            img, m = _rot_x(src, (1 - sp) * 90)
+            region[:] = region * (1 - sp)
+            _over(region, img, m)
+        elif fx == "fold_motion":
+            hw = w // 2
+            deg = (1 - sp) * 90
+            l, ml = _rot_y(src[:, :hw].copy(), deg)
+            r_, mr = _rot_y(src[:, hw:].copy(), -deg)
+            region[:] = region * (1 - sp)
+            _over(region[:, :hw], l, ml)
+            _over(region[:, hw:], r_, mr)
+        elif fx == "spin_motion":
+            sc = max(0.01, sp)
+            img = _spin_blur(_affine(src, angle=(1 - sp) * 360, scale=sc), (1 - sp) * 30)
+            m = _affine(np.ones((h, w), np.float32), angle=(1 - sp) * 360, scale=sc)
+            region[:] = region * (1 - sp)
+            _over(region, img, m)
+        elif fx == "pop_motion":
+            sc = max(0.01, _ease_out_back(min(1.0, p * 1.15)))
+            img = _affine(src, scale=sc)
+            m = _affine(np.ones((h, w), np.float32), scale=sc)
+            _over(region, img, m)
+        elif fx == "pull_motion":
+            sc = 1 + (1 - sp) * 1.5
+            img = _zoom_blur(_zoomed(src, sc), (1 - sp) * 0.5)
+            region[:] = region * (1 - sp) + img * sp
+        elif fx == "spring_motion":
+            off = (1 - _spring(p)) * h
+            _shift(region, src, 0, off)
+        elif fx == "film_roll":            # 필름처럼 위로 감김 (칸 사이 검은 띠)
+            off = (1 - sp) * (h + h * 0.08)
+            prev = region.copy()
+            region[:] = 0
+            _shift(region, prev, 0, off - h - h * 0.08)
+            _shift(region, src, 0, off)
+            region[:] = _dir_blur(region, math.sin(math.pi * p) * h * 0.12, 90)
+        elif fx == "louver":               # 세로 블라인드가 돌며 열림
+            n = 8
+            for b in range(n):
+                x0, x1 = b * w // n, (b + 1) * w // n
+                img, m = _rot_y(src[:, x0:x1].copy(), (1 - sp) * 90, depth=0.2)
+                _over(region[:, x0:x1], img, m)
+        elif fx == "mirror":               # 양쪽에서 거울처럼 접혀 들어옴
+            hw = w // 2
+            q = 1 - sp
+            region[:] = region * (1 - sp)
+            _shift(region[:, :hw], src[:, :hw], -q * hw, 0)
+            _shift(region[:, hw:], src[:, hw:], q * (w - hw), 0)
+            if q > 0.02:                   # 가운데 이음매에 거울 반사처럼 밝은 선
+                c0 = max(0, int(hw - q * hw) - 2)
+                region[:, c0:c0 + 3] = _u8(region[:, c0:c0 + 3] + 120 * q)
+        elif fx == "panel_wipe":           # 세로 판넬이 차례로 내려옴
+            n = 5
+            for b in range(n):
+                x0, x1 = b * w // n, (b + 1) * w // n
+                q = _smooth((sp - b * 0.1) / 0.6)
+                if q > 0:
+                    _shift(region[:, x0:x1], src[:, x0:x1], 0, -(1 - q) * h)
+        elif fx == "slice":                # 비스듬한 조각이 번갈아 미끄러져 들어옴
+            n = 7
+            yy, xx = np.mgrid[:h, :w]
+            band = ((yy + xx * 0.35) / (h + w * 0.35) * n).astype(int)
+            tmp = region.copy()
+            for b in range(n):
+                q = _smooth((sp - b * 0.06) / 0.6)
+                moved = np.zeros_like(src)
+                _shift(moved, src, (1 - q) * w * (1 if b % 2 else -1), 0)
+                mm = (band == b)
+                if q > 0:
+                    tmp[mm] = moved[mm]
+            region[:] = tmp
+        elif fx == "wave":
+            img = _fx_liquid(src, (1 - sp), 1)
+            _reveal(region, img, _field("wipe", h, w), sp, 0.15)
+        return True
+    if fx == "page_peel_fi":
+        apply_fx(region, src, "page_peel", p, entering)
+        return True
+    return False
 
 
 # -------------------------- 타임라인 변환 --------------------------
@@ -1259,7 +2249,17 @@ def slot_rects(orient):
 def timeline(shots, caption=None):
     """샷 목록 → 클립 목록. track 1~4, start/end(프레임), head/tail: black|cut."""
     clips, t, rows = [], 0, []
+    # 제목(세션 자막)이 들어갈 샷: 편집 화면에서 정했으면(caption 표시) 그 샷, 아니면 첫 샷
+    explicit = any("caption" in s or "text" in s for s in shots)
     for no, s in enumerate(shots, 1):
+        # 샷 글자: 편집 화면에서 샷마다 넣은 글자(text) → 없으면 예전 방식(첫 샷에 폴더 제목)
+        if "text" in s:
+            txt = (s.get("text") or "").strip() or None
+        elif explicit:
+            txt = caption if s.get("caption") else None
+        else:
+            txt = caption if no == 1 else None
+        has_cap = bool(CAPTION and txt)
         if s["kind"] in ("single", "single_video"):
             it = s["item"]
             dur = STILL if s["kind"] == "single" else max(FADE * 2 + 1, min(SINGLE_VIDEO_MAX, it.frames))
@@ -1272,7 +2272,7 @@ def timeline(shots, caption=None):
             else:
                 clips.append(dict(track=1, start=t, end=t + dur, item=it, kind=s["kind"], head="black",
                                   tail="black", rect=(0, 0, W, H), motion=s.get("motion"), shot=no))
-            cap = caption if (CAPTION and caption and no == 1) else None
+            cap = txt if has_cap else None
             portrait = it.a.get("h", 0) > it.a.get("w", 0)
             if LETTERBOX and not portrait:   # 검은 여백: 페이드 없이 그대로 (원래 그 비율인 것처럼). 세로 자료는 여백 없이 꽉 차게
                 clips.append(dict(track=5, start=t, end=t + dur, item=it, kind="overlay", head="none",
@@ -1333,6 +2333,10 @@ def timeline(shots, caption=None):
                 rows.append([no, f"{label} 연속x{k} ({j0 + 1}/{k})", tc(st), slot_name(sid), it.name,
                              f"묶음{it.group}" if it.group else ""])
         sec_end = max([c["end"] for c in clips[-n_added:]] + [t + 1]) if n_added else t + 1
+        if has_cap:            # 연속샷 위 제목: 검은 여백이 없으니 화면 안쪽에 테두리 글씨로
+            it0 = (vids or photos or [None])[0]
+            clips.append(dict(track=6, start=t, end=sec_end, item=it0, kind="overlay", head="black",
+                              tail="black", rect=(0, 0, W, H), shot=no, caption=txt, name=f"자막_{txt}", bh=0))
         s["start"], s["end"] = t, sec_end
         t = sec_end
     rows.sort(key=lambda r: (r[0], r[2]))
@@ -2099,6 +3103,10 @@ def save_plan(folder, shots, unused, edited=False):
                             for sid, v in grid_cells(s).items()})
         else:
             d.update(item=_rel(folder, s["item"]), motion=s.get("motion"), breather=bool(s.get("breather")))
+        if "caption" in s:
+            d["caption"] = bool(s["caption"])
+        if "text" in s:
+            d["text"] = s.get("text") or ""
         out.append(d)
     data = dict(version=1, edited=bool(edited), shots=out, unused=[_rel(folder, x) for x in unused])
     (folder / PLAN_FILE).write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -2125,6 +3133,7 @@ def load_plan(folder):
         return it
     for d in data.get("shots", []):
         t = dt.datetime.fromisoformat(d["time"]) if d.get("time") else None
+        n_before = len(shots)
         if d["kind"] == "grid":
             vids, vslots, cells = [], [], {}
             for rel, sid in zip(d.get("videos", []), d.get("vslots", [])):
@@ -2148,6 +3157,10 @@ def load_plan(folder):
                 continue
             shots.append(dict(kind=d["kind"], item=it, motion=d.get("motion"), time=t or it.time,
                               breather=bool(d.get("breather")), fx=d.get("fx") or {}))
+        if "caption" in d and len(shots) > n_before:
+            shots[-1]["caption"] = bool(d["caption"])
+        if "text" in d and len(shots) > n_before:
+            shots[-1]["text"] = d["text"] or ""
     unused = [idx[r] for r in data.get("unused", []) if r in idx and r not in used]
     used |= {_rel(folder, x) for x in unused}
     unused += sorted((it for r, it in idx.items() if r not in used), key=lambda it: it.time)
@@ -2199,8 +3212,6 @@ def cmd_build(folder, preview=False, final=False, use_saved=False, breathers=Non
         log(f"  {folder.name}: 구성할 자료가 없습니다 (sort 먼저 실행했는지 확인)")
         return
     clips, total, rows = timeline(shots, caption=CAPTION_TEXTS.get(folder.name) or folder.name)
-    if CAPTION and shots[0]["kind"] == "grid":
-        log("  ※ 첫 샷이 단독샷이 아니라 세션 자막을 넣지 못했어요 (가로_전체 사진이 없음)")
     out = folder / "_편집"
     if out.exists():
         shutil.rmtree(out)

@@ -115,3 +115,35 @@ def switch(parent, var, command=None):
                          switch_width=46, switch_height=26, corner_radius=13, border_width=0, button_length=0,
                          progress_color=BLUE, button_color="#FFFFFF",
                          button_hover_color="#FFFFFF", fg_color="#D1D6DB", command=command)
+
+
+# ---------------- 창 크기에 맞춰 화면 전체를 같은 비율로 키우기 ----------------
+def dpi_scale(win):
+    """윈도우 '배율'(125% 등) 값. customtkinter가 이미 곱하는 값이라 우리 계산에서는 나눠 줌."""
+    try:
+        from customtkinter.windows.widgets.scaling import ScalingTracker
+        return ScalingTracker.get_window_scaling(win)
+    except Exception:
+        return 1.0
+
+
+def fit_scale(win, base_w, base_h, lo=1.0, hi=2.0):
+    """기본 크기(base) 대비 지금 창이 몇 배인지 (0.1 단위). 창을 키우면 글자·버튼도 같은 비율로 커지게."""
+    d = dpi_scale(win)
+    w, h = win.winfo_width() / d, win.winfo_height() / d
+    if w < 50 or h < 50:
+        return None
+    k = min(w / base_w, h / base_h)
+    return round(max(lo, min(hi, k)) * 10) / 10
+
+
+_CUR_SCALE = [1.0]
+
+
+def apply_scale(k):
+    """화면 요소(버튼·글자·카드) 배율 바꾸기. 같은 값이면 아무것도 안 함. 바뀌었으면 True."""
+    if not k or abs(_CUR_SCALE[0] - k) < 0.01:
+        return False
+    _CUR_SCALE[0] = k
+    ctk.set_widget_scaling(k)
+    return True

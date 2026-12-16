@@ -16,6 +16,7 @@ from PIL import Image, ImageOps, ImageDraw, ImageTk
 
 import church_auto_edit as core
 import theme as T
+from fx_picker import fx_button
 
 SEL = "#FF8A00"
 PANEL = "#F7F8FA"
@@ -130,6 +131,11 @@ class EditorWindow(ctk.CTkToplevel):
         self.playing = False
         self.frame_cache = {}               # 샷 미리보기 프레임 (최근 몇 개만)
         self.rendering = set()
+        self.ui = 1.0                       # 창 크기에 따른 화면 배율 (전체화면이면 커짐)
+        self.dpi = T.dpi_scale(self)
+        self.hover = None                   # 끌고 있을 때 가리키는 칸
+        self.spring = None                  # 타임라인 샷 위에 머무르면 그 샷 열기
+        self._scale_job = None
 
         # ---- 위 막대
         top = ctk.CTkFrame(self, fg_color="transparent")
@@ -138,11 +144,6 @@ class EditorWindow(ctk.CTkToplevel):
         self.v_folder = tk.StringVar(value=self.folders[0].name if self.folders else "")
         T.option(top, self.v_folder, [f.name for f in self.folders], width=160,
                  command=lambda v: self._switch_folder()).pack(side="left", padx=14)
-        ctk.CTkLabel(top, text="자막", font=T.font(13), text_color=T.SUB).pack(side="left", padx=(6, 6))
-        self.v_cap = tk.StringVar()
-        ctk.CTkEntry(top, textvariable=self.v_cap, width=220, height=34, font=T.font(13), corner_radius=10,
-                     border_color=T.LINE, fg_color=T.CARD, placeholder_text="비우면 폴더 이름").pack(side="left")
-        self.v_cap.trace_add("write", lambda *a: self._cap_changed())
         self.b_build = T.primary(top, "이 구성으로 영상 만들기", self.build, width=210, height=42)
         self.b_build.pack(side="right")
         T.secondary(top, "저장", self.save_all, width=80, height=42).pack(side="right", padx=8)
@@ -162,7 +163,7 @@ class EditorWindow(ctk.CTkToplevel):
         T.ghost(th, "－", lambda: self._zoom(0.8), width=34, height=28).pack(side="right", padx=4)
         self.tl_total = ctk.CTkLabel(th, text="", font=T.font(12, True), text_color=T.SUB)
         self.tl_total.pack(side="right", padx=10)
-        self.tl = tk.Canvas(tlc, height=TL_H + 60, bg=T.CARD, highlightthickness=0, cursor="hand2")
+        self.tl = tk.Canvas(tlc, height=self.tlh + 60, bg=T.CARD, highlightthickness=0, cursor="hand2")
         self.tl.pack(fill="x", padx=16, pady=(4, 0))
         self.tl.is_timeline = True
         tsb = ctk.CTkScrollbar(tlc, orientation="horizontal", command=self.tl.xview, height=14)
@@ -191,9 +192,54 @@ class EditorWindow(ctk.CTkToplevel):
 
         self.bind("<Control-z>", lambda e: self.undo())
         self.bind("<space>", self._space)
+        self.bind("<Configure>", self._on_resize, add="+")
         self.bind("<Delete>", lambda e: self._delete_key(e))
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.after(50, self.refresh)
+
+    # ================= 화면 배율 =================
+    @property
+    def k(self):                            # 그림·칸 크기(픽셀) 배율
+        return self.ui * self.dpi
+
+    def sz(self, wh):
+        return (max(8, int(wh[0] * self.k)), max(8, int(wh[1] * self.k)))
+
+    def fs(self, n):                        # tk 글자 크기 (포인트라 윈도우 배율은 이미 반영됨)
+        return max(6, int(round(n * self.ui)))
+
+    @property
+    def pvw(self):
+        return int(PV_W * self.k) // 2 * 2
+
+    @property
+    def pvh(self):
+        return int(PV_H * self.k) // 2 * 2
+
+    @property
+    def tlh(self):
+        return int(TL_H * self.k)
+
+    def _on_resize(self, e):
+        if e.widget is not self:
+            return
+        if self._scale_job:
+            self.after_cancel(self._scale_job)
+        self._scale_job = self.after(300, self._rescale)
+
+    def _rescale(self):
+        self._scale_job = None
+        k = T.fit_scale(self, 1360, 900, hi=2.0)
+        if not k or abs(k - self.ui) < 0.01:
+            return
+        old = self.ui
+        self.ui = k
+        T.apply_scale(k)
+        self.pps = self.pps * k / old
+        self.tl.configure(height=self.tlh + int(60 * self.k))
+        if self.playing:
+            self.pause()
+        self.refresh()
 
     # ================= 데이터 =================
     def cur(self):
@@ -207,6 +253,13 @@ class EditorWindow(ctk.CTkToplevel):
                 s.setdefault("fx", {})
                 if s["kind"] == "grid":
                     s["cells"] = core.grid_cells(s)
+            # 샷 글자: 처음엔 첫 샷에 폴더 제목 (예전 구성의 '제목 위치'도 그대로 옮겨 옴)
+            title = core.CAPTION_TEXTS.get(f.name) or f.name
+            explicit = any("caption" in s for s in shots)
+            for n, s in enumerate(shots):
+                if "text" not in s:
+                    s["text"] = title if (s.get("caption") if explicit else n == 0) else ""
+                s.pop("caption", None)
             self.data[f] = dict(shots=shots, unused=list(unused), dirty=False)
         return f, self.data[f]
 
@@ -241,16 +294,6 @@ class EditorWindow(ctk.CTkToplevel):
             self.stop()
         self.cur_shot, self.sel = 0, None
         self.refresh()
-
-    def _cap_changed(self):
-        f, _ = self.cur()
-        if f is None:
-            return
-        t = self.v_cap.get().strip()
-        if t:
-            core.CAPTION_TEXTS[f.name] = t
-        else:
-            core.CAPTION_TEXTS.pop(f.name, None)
 
     # 자리(pos): ("cell", 샷, 칸, j) | ("video", 샷, i) | ("single", 샷) | ("tray", i) | ("tray_end",)
     def get(self, pos):
@@ -386,6 +429,28 @@ class EditorWindow(ctk.CTkToplevel):
         s.setdefault("fx", {})[key] = new
         self.refresh(inspector=False)
 
+    def set_text(self, i, text, record=True):
+        """i번째 샷 글자 바꾸기 (빈 글자 = 글자 없음)."""
+        sh = self.shots()
+        if not (0 <= i < len(sh)) or (sh[i].get("text") or "") == (text or ""):
+            return
+        if record:
+            self.snapshot()
+        sh[i]["text"] = text or ""
+        self.cur()[1]["dirty"] = True
+        self._draw_timeline()
+
+    def move_text(self, i, j):
+        """타임라인에서 글자 표시를 끌어 다른 샷으로 옮김 (그 샷에 글자가 있으면 서로 바꿈)."""
+        sh = self.shots()
+        if i == j or not (0 <= i < len(sh) and 0 <= j < len(sh)):
+            return self._draw_timeline()
+        self.snapshot()
+        sh[i]["text"], sh[j]["text"] = sh[j].get("text") or "", sh[i].get("text") or ""
+        self.cur_shot, self.sel = j, None
+        self.warn(f"글자를 #{j + 1} 샷으로 옮겼어요.", ok=True)
+        self.refresh()
+
     def set_motion(self, val):
         s = self.shots()[self.cur_shot]
         self.snapshot()
@@ -407,8 +472,6 @@ class EditorWindow(ctk.CTkToplevel):
         if f is None:
             return
         self.cur_shot = max(0, min(self.cur_shot, len(d["shots"]) - 1))
-        if self.v_cap.get().strip() != core.CAPTION_TEXTS.get(f.name, ""):
-            self.v_cap.set(core.CAPTION_TEXTS.get(f.name, ""))
         self.warn("") if not self.msg.cget("text") or self.msg.cget("text_color") == T.GREEN else None
         if inspector:
             self.photos = []
@@ -426,12 +489,11 @@ class EditorWindow(ctk.CTkToplevel):
     def _cell(self, parent, pos, it, size, bg=PANEL):
         ph = self.thumbs.get(it, size, fit_portrait=pos[0] == "single")
         self.photos.append(ph)
-        lb = tk.Label(parent, image=ph, bd=0, highlightthickness=3, cursor="hand2",
-                      highlightbackground=SEL if self.sel == pos else bg, bg=bg)
+        lb = tk.Label(parent, image=ph, bd=0, highlightthickness=max(3, int(3 * self.k)), cursor="hand2",
+                      highlightbackground=SEL if self.sel == pos else bg, bg=bg, highlightcolor=SEL)
         lb.pos = pos
+        lb.base_hl = SEL if self.sel == pos else bg
         lb.bind("<ButtonPress-1>", self._press)
-        lb.bind("<B1-Motion>", self._motion)
-        lb.bind("<ButtonRelease-1>", self._release)
         return lb
 
     def _draw_inspector(self):
@@ -459,9 +521,9 @@ class EditorWindow(ctk.CTkToplevel):
         # 미리보기
         pvf = ctk.CTkFrame(row, fg_color="transparent")
         pvf.pack(side="left", anchor="n")
-        self.pv = tk.Canvas(pvf, width=PV_W, height=PV_H, bg="#111", highlightthickness=0, cursor="hand2")
+        self.pv = tk.Canvas(pvf, width=self.pvw, height=self.pvh, bg="#111", highlightthickness=0, cursor="hand2")
         self.pv.pack()
-        still = self.thumbs.shot(s, (PV_W, PV_H))
+        still = self.thumbs.shot(s, (self.pvw, self.pvh))
         self._pv_still = ImageTk.PhotoImage(still)
         if not self.playing:
             self.pv.create_image(0, 0, image=self._pv_still, anchor="nw")
@@ -495,7 +557,8 @@ class EditorWindow(ctk.CTkToplevel):
             r.pack(fill="x", padx=16, pady=4)
             ctk.CTkLabel(r, text=lab, font=T.font(13), text_color=T.TEXT).pack(side="left")
             v = tk.StringVar(value=cur.get(key) or DEFAULT_FX)
-            T.option(r, v, FX_CHOICES, width=170, command=lambda val, key=key: self.set_fx(key, val)).pack(side="right")
+            fx_button(r, v, command=lambda val, key=key: self.set_fx(key, val), extras=[DEFAULT_FX, core.RANDOM_FX],
+                      width=210, sample=lambda s=s: self.thumbs.shot(s, (320, 180))).pack(side="right")
         if s["kind"] == "single":
             r = ctk.CTkFrame(fx, fg_color="transparent")
             r.pack(fill="x", padx=16, pady=4)
@@ -503,6 +566,44 @@ class EditorWindow(ctk.CTkToplevel):
             name = next((k for k, v in MOTIONS.items() if v == s.get("motion")), "천천히 확대")
             v = tk.StringVar(value=name)
             T.option(r, v, list(MOTIONS), width=170, command=self.set_motion).pack(side="right")
+        # 글자 (제목·자막) — 샷마다 원하는 글자
+        ctk.CTkFrame(fx, height=1, fg_color=T.LINE).pack(fill="x", padx=16, pady=(10, 6))
+        r = ctk.CTkFrame(fx, fg_color="transparent")
+        r.pack(fill="x", padx=16, pady=2)
+        ctk.CTkLabel(r, text="이 샷에 글자 넣기", font=T.font(13), text_color=T.TEXT).pack(side="left")
+        f, _ = self.cur()
+        has = bool((s.get("text") or "").strip())
+        v_on = tk.BooleanVar(value=has)
+        v_txt = tk.StringVar(value=s.get("text") or "")
+        ent = ctk.CTkEntry(fx, textvariable=v_txt, height=36, font=T.font(14), corner_radius=10, border_color=T.LINE,
+                           fg_color=T.CARD, placeholder_text="제목이나 넣고 싶은 글자 (예: 1일차, 입단식, 감사합니다)")
+
+        def toggle():
+            if v_on.get():
+                v_txt.set(v_txt.get() or core.CAPTION_TEXTS.get(f.name) or f.name)
+                ent.focus_set()
+            else:
+                v_txt.set("")
+            self.set_text(i, v_txt.get())
+
+        def typed(*_):
+            if getattr(self, "_txt_job", None):
+                self.after_cancel(self._txt_job)
+            first = not getattr(self, "_txt_editing", False)
+            self._txt_editing = True
+
+            def commit():
+                self._txt_job = None
+                self._txt_editing = False
+                v_on.set(bool(v_txt.get().strip()))
+            self._txt_job = self.after(500, commit)
+            self.set_text(i, v_txt.get(), record=first)   # 한 번 고치는 동안은 되돌리기 1번으로
+        T.switch(r, v_on, command=toggle).pack(side="right")
+        ent.pack(fill="x", padx=16, pady=(6, 2))
+        v_txt.trace_add("write", typed)
+        ctk.CTkLabel(fx, text="여러 샷에 넣을 수 있어요 · 타임라인의 노란 T 표시를 끌면 다른 샷으로 옮겨져요\n"
+                              "글꼴·크기·위치는 메인 화면의 [자막 꾸미기]에서 정해요",
+                     font=T.font(11), text_color=T.SUB, anchor="w", justify="left").pack(fill="x", padx=16)
         ctk.CTkFrame(fx, height=8, fg_color="transparent").pack()
 
         # 칸들
@@ -513,16 +614,16 @@ class EditorWindow(ctk.CTkToplevel):
         box = tk.Frame(cf, bg=T.CARD)
         box.pack(fill="x", anchor="w")
         if s["kind"] != "grid":
-            self._cell(box, ("single", i), s["item"], SINGLE, bg=T.CARD).pack(side="left")
+            self._cell(box, ("single", i), s["item"], self.sz(SINGLE), bg=T.CARD).pack(side="left")
             return
         vpos = {sid: n for n, sid in enumerate(s["vslots"])}
-        size = H_CELL if s["orient"] == "H" else V_CELL
+        size = self.sz(H_CELL if s["orient"] == "H" else V_CELL)
         if s["orient"] == "H" and s["k"] >= 3:
-            size = (128, 72)
+            size = self.sz((128, 72))
         for j in range(s["k"]):
             fr = tk.Frame(box, bg=T.CARD)
             fr.pack(side="left", padx=(0, 14), anchor="n")
-            tk.Label(fr, text=f"{j + 1}번째 화면", bg=T.CARD, fg=T.HINT, font=(T.FAMILY, 10)).pack(anchor="w")
+            tk.Label(fr, text=f"{j + 1}번째 화면", bg=T.CARD, fg=T.HINT, font=(T.FAMILY, self.fs(10))).pack(anchor="w")
             g = tk.Frame(fr, bg=T.CARD)
             g.pack()
             for sid, _ in core.slot_rects(s["orient"]):
@@ -541,9 +642,9 @@ class EditorWindow(ctk.CTkToplevel):
         g.pack(fill="x")
         g.pos = ("tray_end",)
         for n, it in enumerate(unused):
-            self._cell(g, ("tray", n), it, TRAY, bg=T.CARD).grid(row=n // 2, column=n % 2, padx=2, pady=2)
+            self._cell(g, ("tray", n), it, self.sz(TRAY), bg=T.CARD).grid(row=n // 2, column=n % 2, padx=2, pady=2)
         if not unused:
-            lb = tk.Label(g, text="안 쓴 자료가 없어요", bg=T.CARD, fg=T.HINT, font=(T.FAMILY, 11))
+            lb = tk.Label(g, text="안 쓴 자료가 없어요", bg=T.CARD, fg=T.HINT, font=(T.FAMILY, self.fs(11)))
             lb.grid(row=0, column=0, pady=20)
             lb.pos = ("tray_end",)
 
@@ -579,23 +680,31 @@ class EditorWindow(ctk.CTkToplevel):
             while k * step < tt + d:
                 xx = x0 + (k * step - tt) / d * (x1 - x0)
                 c.create_line(xx, 14, xx, 22, fill="#C9CED4")
-                c.create_text(xx, 8, text=f"{int(k * step // 60)}:{int(k * step % 60):02d}", fill=T.HINT, font=(T.FAMILY, 8))
+                c.create_text(xx, 8, text=f"{int(k * step // 60)}:{int(k * step % 60):02d}", fill=T.HINT, font=(T.FAMILY, self.fs(8)))
                 k += 1
             tt += d
-        y0, y1 = 26, 26 + TL_H
+        y0, y1 = 26, 26 + self.tlh
         for i, ((x0, x1), s) in enumerate(zip(lay, sh)):
             tag = f"shot{i}"
             col = COLORS["breather"] if s.get("breather") else COLORS.get(s["kind"], "#EEE")
             sel = i == self.cur_shot
             c.create_rectangle(x0, y0, x1, y1, fill=col, outline=T.BLUE if sel else "#C9D3DF", width=3 if sel else 1,
                                tags=(tag, "block"))
-            tw = int(min(x1 - x0 - 8, (TL_H - 26) * 16 / 9))
+            tw = int(min(x1 - x0 - 8, (self.tlh - 26) * 16 / 9))
             if tw > 16:
                 ph = ImageTk.PhotoImage(self.thumbs.shot(s, (tw, int(tw * 9 / 16))))
                 self.tl_photos.append(ph)
                 c.create_image(x0 + 4, y0 + 4, image=ph, anchor="nw", tags=(tag, "block"))
             label = f"#{i + 1} " + ("한장" if s["kind"] != "grid" else ("가로" if s["orient"] == "H" else "세로") + f"×{s['k']}")
-            c.create_text(x0 + 6, y1 - 11, text=label, anchor="w", fill=T.TEXT, font=(T.FAMILY, 9, "bold"), tags=(tag, "block"))
+            c.create_text(x0 + 6, y1 - 11, text=label, anchor="w", fill=T.TEXT, font=(T.FAMILY, self.fs(9), "bold"), tags=(tag, "block"))
+            if (s.get("text") or "").strip():       # 글자 표시 (끌어서 다른 샷으로 옮기기)
+                title = s["text"].strip()[:10]
+                fnt = (T.FAMILY, self.fs(9), "bold")
+                tw_ = len(title) * self.fs(9) * 1.1 + 26
+                c.create_rectangle(x0 + 4, y0 + 4, x0 + 4 + tw_, y0 + 4 + 20 * self.k, fill="#FFD43B", outline="#E0A800",
+                                   tags=("capbadge", f"cap{i}"))
+                c.create_text(x0 + 10, y0 + 4 + 10 * self.k, text="T  " + title, anchor="w", fill="#3D2E00", font=fnt,
+                              tags=("capbadge", f"cap{i}"))
             fx = s.get("fx") or {}
             if fx.get("in"):
                 c.create_polygon(x0, y0, x0 + 12, y0, x0, y0 + 12, fill=T.BLUE, outline="", tags=(tag, "block"))
@@ -604,8 +713,8 @@ class EditorWindow(ctk.CTkToplevel):
             names = [f"시작 {fx['in']}" if fx.get("in") else "", f"끝 {fx['out']}" if fx.get("out") else ""]
             note = " · ".join(n for n in names if n)
             if note and x1 - x0 > 90:
-                c.create_text(x0 + 4, y1 + 12, text=note, anchor="w", fill=T.BLUE, font=(T.FAMILY, 8))
-        c.configure(scrollregion=(0, 0, end, TL_H + 60))
+                c.create_text(x0 + 4, y1 + 12, text=note, anchor="w", fill=T.BLUE, font=(T.FAMILY, self.fs(8)))
+        c.configure(scrollregion=(0, 0, end, self.tlh + 60))
 
     def _zoom(self, f):
         self.pps = max(8, min(120, self.pps * f))
@@ -626,7 +735,14 @@ class EditorWindow(ctk.CTkToplevel):
         return len(lay)
 
     def _tl_press(self, e):
-        x = self.tl.canvasx(e.x)
+        x, y = self.tl.canvasx(e.x), self.tl.canvasy(e.y)
+        hit = self.tl.find_overlapping(x - 1, y - 1, x + 1, y + 1)
+        for h in hit:                       # 글자 표시를 끌어 다른 샷으로
+            tags = self.tl.gettags(h)
+            if "capbadge" in tags:
+                src = next(int(t[3:]) for t in tags if t.startswith("cap") and t[3:].isdigit())
+                self.tl_drag = dict(cap=True, src=src, x=x, last=x, moved=False)
+                return
         i = self._tl_index(x)
         self.tl_drag = dict(i=i, x=x, moved=False) if i is not None else None
 
@@ -635,22 +751,35 @@ class EditorWindow(ctk.CTkToplevel):
         if not d:
             return
         x = self.tl.canvasx(e.x)
-        if abs(x - d["x"]) > 6:
-            d["moved"] = True
-            self.tl.move(f"shot{d['i']}", x - d.get("last", d["x"]), 0)
+        if abs(x - d["x"]) <= 6 and not d["moved"]:
+            return
+        d["moved"] = True
+        if d.get("cap"):
+            self.tl.move(f"cap{d['src']}", x - d["last"], 0)
             d["last"] = x
-            self.tl.delete("ins")
-            g = self._tl_gap(x)
-            lay = self._layout()
-            gx = lay[g][0] - 3 if g < len(lay) else (lay[-1][1] + 3 if lay else 10)
-            self.tl.create_line(gx, 20, gx, 26 + TL_H + 4, fill=SEL, width=3, tags="ins")
-            self.tl.tag_raise(f"shot{d['i']}")
+            self.tl.tag_raise(f"cap{d['src']}")
+            self._tl_hover_block(self._tl_index(x))
+            return
+        self.tl.move(f"shot{d['i']}", x - d.get("last", d["x"]), 0)
+        d["last"] = x
+        self._tl_insert_line(self._tl_gap(x))
+        self.tl.tag_raise(f"shot{d['i']}")
 
     def _tl_release(self, e):
         d, self.tl_drag = getattr(self, "tl_drag", None), None
         self.tl.delete("ins")
+        self.tl.delete("hover")
         if not d:
             return
+        x = self.tl.canvasx(e.x)
+        if d.get("cap"):
+            j = self._tl_index(x)
+            if d["moved"] and j is not None:
+                return self.move_text(d["src"], j)
+            if not d["moved"] and d["src"] != self.cur_shot:
+                self.cur_shot, self.sel = d["src"], None
+                return self.refresh()
+            return self._draw_timeline()
         if not d["moved"]:
             if d["i"] != self.cur_shot:
                 self.cur_shot, self.sel = d["i"], None
@@ -658,15 +787,30 @@ class EditorWindow(ctk.CTkToplevel):
                     return self.start_play(d["i"])
                 self.refresh()
             return
-        g = self._tl_gap(self.tl.canvasx(e.x))
+        g = self._tl_gap(x)
         j = g - 1 if g > d["i"] else g
         if j == d["i"]:
             return self._draw_timeline()
         self.move_shot(d["i"], j)
 
+    def _tl_insert_line(self, g):
+        self.tl.delete("ins")
+        lay = self._layout()
+        gx = lay[g][0] - 3 if g < len(lay) else (lay[-1][1] + 3 if lay else 10)
+        self.tl.create_line(gx, 20, gx, 26 + self.tlh + 4, fill=SEL, width=3, tags="ins")
+
+    def _tl_hover_block(self, i, ok=True):
+        self.tl.delete("hover")
+        lay = self._layout()
+        if i is not None and i < len(lay):
+            x0, x1 = lay[i]
+            self.tl.create_rectangle(x0 - 2, 24, x1 + 2, 28 + self.tlh, outline=T.GREEN if ok else T.RED, width=4,
+                                     tags="hover")
+
     # ================= 사진 끌어다 놓기 =================
-    def _target(self, e):
-        w = self.winfo_containing(e.x_root, e.y_root)
+    # 누르면 그때부터 창 전체에서 마우스를 따라감 (화면이 다시 그려져도 끌기가 끊기지 않게)
+    def _target(self, x_root, y_root):
+        w = self.winfo_containing(x_root, y_root)
         while w is not None:
             if getattr(w, "is_timeline", False):
                 return ("timeline", w)
@@ -676,48 +820,131 @@ class EditorWindow(ctk.CTkToplevel):
         return (None, None)
 
     def _press(self, e):
-        self.drag = dict(src=e.widget.pos, x=e.x_root, y=e.y_root, moved=False, img=e.widget.cget("image"))
+        self.drag = dict(src=e.widget.pos, x=e.x_root, y=e.y_root, moved=False)
+        self.bind_all("<B1-Motion>", self._motion)
+        self.bind_all("<ButtonRelease-1>", self._release)
 
-    def _motion(self, e):
-        if not self.drag:
-            return
-        if not self.drag["moved"] and abs(e.x_root - self.drag["x"]) + abs(e.y_root - self.drag["y"]) > 8:
-            self.drag["moved"] = True
-            it = self.get(self.drag["src"])
-            if it is not None:
-                self.ghost = tk.Toplevel(self)
-                self.ghost.overrideredirect(True)
-                try:
-                    self.ghost.attributes("-alpha", 0.8)
-                    self.ghost.attributes("-topmost", True)
-                except tk.TclError:
-                    pass
-                self._ghost_img = self.thumbs.get(it, (120, 68))
-                tk.Label(self.ghost, image=self._ghost_img, bd=2, bg=SEL).pack()
-        if self.ghost is not None:
-            self.ghost.geometry(f"+{e.x_root + 12}+{e.y_root + 12}")
-            tgt, w = self._target(e)
-            self.tl.delete("ins")
-            if tgt == "timeline":
-                x = self.tl.canvasx(e.x_root - self.tl.winfo_rootx())
-                g = self._tl_gap(x)
-                lay = self._layout()
-                gx = lay[g][0] - 3 if g < len(lay) else (lay[-1][1] + 3 if lay else 10)
-                self.tl.create_line(gx, 20, gx, 26 + TL_H + 4, fill=SEL, width=3, tags="ins")
-
-    def _release(self, e):
+    def _end_drag(self):
+        self.unbind_all("<B1-Motion>")
+        self.unbind_all("<ButtonRelease-1>")
         if self.ghost is not None:
             self.ghost.destroy()
             self.ghost = None
+        self._set_hover(None)
+        if self.spring:
+            self.after_cancel(self.spring[1])
+            self.spring = None
         self.tl.delete("ins")
+        self.tl.delete("hover")
+
+    def _set_hover(self, w, ok=True):
+        if self.hover is not None and self.hover is not w:
+            try:
+                self.hover.configure(highlightbackground=self.hover.base_hl)
+            except tk.TclError:
+                pass
+        self.hover = w
+        if w is not None:
+            try:
+                w.configure(highlightbackground=T.GREEN if ok else T.RED)
+            except tk.TclError:
+                pass
+
+    def _tl_zone(self, x):
+        """타임라인 x 위치: ('block', i) 샷 위 / ('gap', g) 샷 사이(새 한장샷 자리)."""
+        lay = self._layout()
+        for i, (x0, x1) in enumerate(lay):
+            edge = min(16 * self.k, (x1 - x0) * 0.2)
+            if x0 + edge <= x <= x1 - edge:
+                return ("block", i)
+        return ("gap", self._tl_gap(x))
+
+    def _motion(self, e):
+        dr = self.drag
+        if not dr:
+            return
+        if not dr["moved"]:
+            if abs(e.x_root - dr["x"]) + abs(e.y_root - dr["y"]) <= 8:
+                return
+            dr["moved"] = True
+            it = self.get(dr["src"])
+            if it is None:
+                self.drag = None
+                return self._end_drag()
+            self.ghost = tk.Toplevel(self)
+            self.ghost.overrideredirect(True)
+            try:
+                self.ghost.attributes("-alpha", 0.85)
+                self.ghost.attributes("-topmost", True)
+            except tk.TclError:
+                pass
+            self._ghost_img = self.thumbs.get(it, self.sz((120, 68)))
+            tk.Label(self.ghost, image=self._ghost_img, bd=2, bg=SEL).pack()
+        self.ghost.geometry(f"+{e.x_root + 14}+{e.y_root + 14}")
+        tgt, w = self._target(e.x_root, e.y_root)
+        it = self.get(dr["src"])
+        if tgt == "timeline":
+            self._set_hover(None)
+            x = self.tl.canvasx(e.x_root - self.tl.winfo_rootx())
+            kind, i = self._tl_zone(x)
+            if kind == "gap":
+                self.tl.delete("hover")
+                self._tl_insert_line(i)
+                self._spring(None)
+            else:
+                self.tl.delete("ins")
+                s = self.shots()[i]
+                ok = s["kind"] != "grid" and self.accepts(("single", i), it) is None
+                self._tl_hover_block(i, ok or s["kind"] == "grid")
+                self._spring(i)
+            return
+        self.tl.delete("ins")
+        self.tl.delete("hover")
+        self._spring(None)
+        if tgt is not None and tgt not in (("tray_end",),) and tgt != dr["src"] and hasattr(w, "base_hl"):
+            why = self.accepts(tgt, it)
+            if why is None and tgt[0] in ("cell", "video", "single"):
+                why = self.accepts(dr["src"], self.get(tgt)) if self.get(tgt) is not None or dr["src"][0] in ("video", "single") else None
+            self._set_hover(w, why is None)
+        else:
+            self._set_hover(None)
+
+    def _spring(self, i):
+        """끌면서 타임라인의 샷 위에 잠깐 머무르면 그 샷을 위에 열어 줌 → 그 샷 칸에 바로 놓을 수 있음."""
+        if self.spring and self.spring[0] == i:
+            return
+        if self.spring:
+            self.after_cancel(self.spring[1])
+            self.spring = None
+        if i is None or i == self.cur_shot:
+            return
+
+        def open_it():
+            self.spring = None
+            if self.drag and self.drag.get("moved"):
+                self.cur_shot, self.sel = i, None
+                self.refresh()
+                self.warn(f"#{i + 1} 샷을 열었어요. 원하는 칸에 놓으세요.", ok=True)
+        self.spring = (i, self.after(550, open_it))
+
+    def _release(self, e):
         dr, self.drag = self.drag, None
+        self._end_drag()
         if not dr:
             return
         if dr["moved"]:
-            tgt, w = self._target(e)
+            tgt, w = self._target(e.x_root, e.y_root)
             if tgt == "timeline":
                 x = self.tl.canvasx(e.x_root - self.tl.winfo_rootx())
-                return self.insert_single(dr["src"], self._tl_gap(x))
+                kind, i = self._tl_zone(x)
+                if kind == "gap":
+                    return self.insert_single(dr["src"], i)
+                s = self.shots()[i]
+                if s["kind"] != "grid":            # 한장샷 위에 놓으면 그 사진과 바꾸기
+                    return self.swap(dr["src"], ("single", i))
+                self.cur_shot, self.sel = i, None
+                self.refresh()
+                return self.warn(f"#{i + 1} 연속샷을 열었어요. 원하는 칸에 다시 끌어다 놓으세요.", ok=True)
             if tgt is not None and tgt != dr["src"]:
                 return self.swap(dr["src"], tgt)
             return
@@ -817,8 +1044,8 @@ class EditorWindow(ctk.CTkToplevel):
                     tuple((k, tuple(str(x.path) if x else "" for x in v)) for k, v in sorted(s["cells"].items())))
         else:
             body = (str(s["item"].path), s.get("motion"))
-        cap = (core.CAPTION_TEXTS.get(f.name) or f.name) if i == 0 else None
-        return (str(f), s["kind"], body, tuple(sorted((s.get("fx") or {}).items(), key=str)), cap)
+        cap = (s.get("text") or "").strip() or None
+        return (str(f), s["kind"], body, tuple(sorted((s.get("fx") or {}).items(), key=str)), self.pvw, cap)
 
     def _render(self, i, then=None):
         """i번째 샷 미리보기 프레임을 뒤에서 만들어 두기."""
@@ -842,8 +1069,8 @@ class EditorWindow(ctk.CTkToplevel):
             frames, err = None, None
             try:
                 clips, total, _ = core.timeline([shot], caption=cap)
-                core.prepare_preview(clips, scale=PV_W / core.W * 1.4)
-                pv = core.Previewer(clips, PV_W)
+                core.prepare_preview(clips, scale=self.pvw / core.W * 1.4)
+                pv = core.Previewer(clips, self.pvw)
                 frames = [pv.frame(t) for t in range(total)]
                 pv.close()
             except Exception as ex:
@@ -884,7 +1111,7 @@ class EditorWindow(ctk.CTkToplevel):
             try:
                 self.pv.delete("all")
                 self.pv.create_image(0, 0, image=self._pv_still, anchor="nw")
-                self.pv.create_text(PV_W // 2, PV_H // 2, text="준비 중…", fill="#fff", font=(T.FAMILY, 14, "bold"))
+                self.pv.create_text(self.pvw // 2, self.pvh // 2, text="준비 중…", fill="#fff", font=(T.FAMILY, self.fs(14), "bold"))
             except tk.TclError:
                 pass
             return self._render(i, lambda: self._play_shot(i, token))
@@ -904,7 +1131,7 @@ class EditorWindow(ctk.CTkToplevel):
             x0, x1 = lay[i]
             x = x0 + (x1 - x0) * n / max(1, len(frames))
             self.tl.delete("playhead")
-            self.tl.create_line(x, 14, x, 26 + TL_H + 6, fill="#E5484D", width=2, tags="playhead")
+            self.tl.create_line(x, 14, x, 26 + self.tlh + 6, fill="#E5484D", width=2, tags="playhead")
             self.tl.create_polygon(x - 6, 12, x + 6, 12, x, 20, fill="#E5484D", outline="", tags="playhead")
         if n % 3 == 0:
             self._update_transport(n, len(frames))
@@ -923,6 +1150,10 @@ class EditorWindow(ctk.CTkToplevel):
             d["shots"] = shots
             core.save_plan(f, shots, d["unused"], edited=True)
             d["dirty"] = False
+        try:                                # 제목 글자는 앱 설정에도 저장
+            self.master.save_cfg()
+        except Exception:
+            pass
         if not quiet:
             self.warn("저장했어요.", ok=True)
             self.after(2500, lambda: self.warn(""))
