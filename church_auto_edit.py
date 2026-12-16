@@ -3283,11 +3283,33 @@ def cmd_build_all(root, preview=False, final=False, use_saved=False):
     return results
 
 
+ORDER_FILE = "_카테고리순서.json"
+
+
+def load_order(root):
+    """구성 편집에서 정한 카테고리 순서 (폴더 이름 목록). 없으면 []."""
+    try:
+        v = json.loads((Path(root) / ORDER_FILE).read_text(encoding="utf-8"))
+        return [str(x) for x in v] if isinstance(v, list) else []
+    except Exception:
+        return []
+
+
+def save_order(root, names):
+    try:
+        (Path(root) / ORDER_FILE).write_text(json.dumps(list(names), ensure_ascii=False), encoding="utf-8")
+    except Exception as e:
+        log(f"  ※ 카테고리 순서 저장 실패: {e.__class__.__name__}")
+
+
 def subfolders(root):
     root = Path(root)
     if any((root / d).is_dir() for d in DIRS.values()) or any(is_media(p) for p in root.iterdir()):
         return [root]
-    return sorted([p for p in root.iterdir() if p.is_dir() and not p.name.startswith(("_", "."))], key=natural_key)
+    fs = sorted([p for p in root.iterdir() if p.is_dir() and not p.name.startswith(("_", "."))], key=natural_key)
+    order = {n: i for i, n in enumerate(load_order(root))}
+    # 정한 순서가 있으면 그 순서대로, 새로 생긴 폴더는 뒤에 (이름순)
+    return sorted(fs, key=lambda p: (0, order[p.name]) if p.name in order else (1, 0))
 
 
 def main():

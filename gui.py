@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """VideoAuto — 창 화면(GUI). 실행 파일의 시작점."""
-import json, os, queue, subprocess, sys, threading, traceback
+import json, os, queue, shutil, subprocess, sys, threading, traceback
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox
@@ -96,7 +96,14 @@ class App(ctk.CTk):
     def rescale(self):
         """창을 키우면(전체화면 등) 화면 요소도 같은 비율로 커지게."""
         self._scale_job = None
-        T.apply_scale(T.fit_scale(self, 720, 860, hi=1.8))
+        k = T.fit_scale(self, 720, 860, hi=1.8)
+        if k:
+            try:
+                z = min(1.6, max(0.7, float(self.cfg.get("ui_zoom", 1.0))))
+            except Exception:
+                z = 1.0
+            k = round(k * z * 20) / 20
+        T.apply_scale(k)
 
     def report_callback_exception(self, exc, val, tb):
         """화면(버튼·편집 창 등)에서 난 오류를 그냥 묻히지 않게: 작업 기록 + 오류 파일 + 알림."""
@@ -174,7 +181,10 @@ class App(ctk.CTk):
         T.ghost(r.right, "고르기", self._pick_src, width=72).pack()
         r = T.row(c1, "결과 저장 폴더", short_path(self.v_out.get()) or "받은 자료 옆에 자동으로 만들어요")
         self.out_sub = r.sub
-        T.ghost(r.right, "고르기", self._pick_out, width=72).pack()
+        T.ghost(r.right, "고르기", self._pick_out, width=72).pack(side="left")
+        ctk.CTkButton(r.right, text="비우기", command=self.clear_out_ask, width=64, height=32, font=T.font(13),
+                      fg_color="#FDECEC", hover_color="#F9D6D6", text_color=T.RED, corner_radius=10).pack(
+            side="left", padx=(6, 0))
         r = T.row(c1, "나누는 기준", "날짜별: 1일차, 2일차 …  /  폴더 이름: 받은 하위 폴더 그대로")
         ctk.CTkSegmentedButton(r.right, values=list(BY_OPTS), variable=self.v_by, font=T.font(13, True), height=36,
                                selected_color="#FFFFFF", selected_hover_color="#FFFFFF", unselected_color="#EEF0F3",
@@ -326,6 +336,62 @@ class App(ctk.CTk):
                 self.v_out.set(str(Path(d).parent / f"{Path(d).name}_정리"))
                 self.out_sub.configure(text=short_path(self.v_out.get()))
 
+    def clear_out_ask(self):
+        out = Path(self.v_out.get().strip()) if self.v_out.get().strip() else None
+        if not out or not out.is_dir():
+            return messagebox.showinfo(APP_NAME, "결과 저장 폴더가 아직 없어요.")
+        files = [p for p in out.rglob("*") if p.is_file()]
+        if not any(out.iterdir()):
+            return messagebox.showinfo(APP_NAME, f"'{out.name}' 폴더는 이미 비어 있어요.")
+        if messagebox.askyesno(APP_NAME, f"결과 폴더 '{out.name}' 안의 파일 {len(files)}개를 싹 지울까요?\n"
+                                         f"({short_path(str(out))})\n\n지운 파일은 휴지통으로 가요. 폴더는 그대로 남아요.",
+                               icon="warning"):
+            src = Path(self.v_src.get().strip()) if self.v_src.get().strip() else None
+            if self.clear_out(out, src):
+                self.status.configure(text=f"'{out.name}' 폴더를 비웠어요.", text_color=T.SUB)
+
+    def clear_out(self, out, src=None):
+        """결과 폴더 안을 비움 (폴더 자체는 남김). 받은 자료·내 폴더 같은 위험한 곳이면 거절."""
+        if self.worker and self.worker.is_alive():
+            messagebox.showerror(APP_NAME, "작업 중에는 폴더를 비울 수 없어요. 끝난 뒤에 해 주세요.")
+            return False
+        out = Path(out).resolve()
+        home = Path.home().resolve()
+        risky = {home, Path(out.anchor)} | {(home / d).resolve() for d in
+                                            ("Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music",
+                                             "바탕 화면", "문서", "다운로드", "사진", "동영상", "OneDrive")}
+        why = None
+        if out in risky or len(out.parts) <= 2:
+            why = "내 폴더·바탕화면·드라이브 같은 큰 폴더는 통째로 비울 수 없어요."
+        elif src:
+            s = Path(src).resolve()
+            if s == out or out in s.parents:
+                why = "받은 자료(원본)가 이 폴더 안에 있어서 비울 수 없어요."
+        if why:
+            messagebox.showerror(APP_NAME, why + "\n결과 폴더를 따로 골라 주세요.")
+            return False
+        try:
+            from send2trash import send2trash
+        except Exception:
+            send2trash = None
+        failed = []
+        for p in list(out.iterdir()):
+            try:
+                if send2trash:
+                    send2trash(str(p))
+                elif p.is_dir() and not p.is_symlink():
+                    shutil.rmtree(p)
+                else:
+                    p.unlink()
+            except Exception:
+                failed.append(p.name)
+        if failed:
+            messagebox.showerror(APP_NAME, f"{len(failed)}개는 지우지 못했어요 (다른 프로그램에서 열려 있을 수 있어요):\n"
+                                           + "\n".join(failed[:8]))
+            return False
+        self._log(f"결과 폴더 비움: {out}")
+        return True
+
     def _pick_out(self):
         d = filedialog.askdirectory(title="결과 저장 폴더 선택")
         if d:
@@ -385,8 +451,14 @@ class App(ctk.CTk):
         except ValueError:
             pass
         if out.exists() and any(out.iterdir()):
-            if not messagebox.askyesno(APP_NAME, f"'{out.name}' 폴더가 비어 있지 않아요.\n"
-                                                 "기존 내용에 추가로 정리할까요?\n(새로 하려면 '아니요' 후 빈 폴더를 고르세요)"):
+            n = sum(1 for _ in out.rglob("*") if _.is_file())
+            ans = messagebox.askyesnocancel(
+                APP_NAME, f"결과 폴더 '{out.name}'에 이미 파일이 {n}개 있어요.\n\n"
+                          "[예] 폴더 안을 싹 비우고 새로 정리 (지운 파일은 휴지통으로)\n"
+                          "[아니요] 기존 내용에 이어서 추가로 정리\n[취소] 그만두기", icon="warning")
+            if ans is None:
+                return
+            if ans and not self.clear_out(out, src):
                 return
         self._clear_log()
         self._run(self._job_organize_sort, c)

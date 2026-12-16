@@ -109,6 +109,9 @@ class Thumbs:
         return self.comp[key]
 
 
+ZOOM_MIN, ZOOM_MAX = 0.7, 1.6         # '화면 크기' 조절 범위
+
+
 class EditorWindow(ctk.CTkToplevel):
     def __init__(self, master, root, folders, on_build=None):
         super().__init__(master, fg_color=T.BG)
@@ -142,12 +145,40 @@ class EditorWindow(ctk.CTkToplevel):
         top.pack(fill="x", padx=20, pady=(14, 6))
         ctk.CTkLabel(top, text="구성 편집", font=T.font(22, True), text_color=T.TEXT).pack(side="left")
         self.v_folder = tk.StringVar(value=self.folders[0].name if self.folders else "")
-        T.option(top, self.v_folder, [f.name for f in self.folders], width=160,
-                 command=lambda v: self._switch_folder()).pack(side="left", padx=14)
         self.b_build = T.primary(top, "이 구성으로 영상 만들기", self.build, width=210, height=42)
         self.b_build.pack(side="right")
         T.secondary(top, "저장", self.save_all, width=80, height=42).pack(side="right", padx=8)
         T.ghost(top, "↶ 되돌리기", self.undo, width=96, height=42).pack(side="right")
+        # 화면 크기 (창 크기에 맞춘 배율 × 내가 정한 배율, 앱 설정에 저장)
+        zf = ctk.CTkFrame(top, fg_color="#F1F3F5", corner_radius=10)
+        zf.pack(side="right", padx=(0, 14))
+        ctk.CTkLabel(zf, text="화면 크기", font=T.font(12), text_color=T.SUB).pack(side="left", padx=(10, 4))
+        T.ghost(zf, "－", lambda: self.set_zoom(-0.1), width=30, height=30).pack(side="left", pady=4)
+        self.zoom_lbl = ctk.CTkLabel(zf, text="", width=46, font=T.font(13, True), text_color=T.TEXT, cursor="hand2")
+        self.zoom_lbl.pack(side="left")
+        self.zoom_lbl.bind("<Button-1>", lambda e: self.set_zoom(None))
+        T.ghost(zf, "＋", lambda: self.set_zoom(0.1), width=30, height=30).pack(side="left", padx=(0, 4), pady=4)
+        try:
+            self.user_zoom = float(master.cfg.get("ui_zoom", 1.0))
+        except Exception:
+            self.user_zoom = 1.0
+        self.user_zoom = min(ZOOM_MAX, max(ZOOM_MIN, self.user_zoom))
+        self.zoom_lbl.configure(text=f"{round(self.user_zoom * 100)}%")
+
+        # ---- 카테고리 (클릭해서 고르기 · 좌우로 끌거나 ◀ ▶로 순서 바꾸기 → 전체 영상 순서)
+        cb = ctk.CTkFrame(self, fg_color="transparent")
+        cb.pack(fill="x", padx=20, pady=(0, 4))
+        ctk.CTkLabel(cb, text="카테고리", font=T.font(13, True), text_color=T.SUB).pack(side="left", padx=(0, 8))
+        self.cat_move = ctk.CTkFrame(cb, fg_color="transparent")
+        self.cat_move.pack(side="right")
+        ctk.CTkLabel(self.cat_move, text="고른 카테고리 순서", font=T.font(12), text_color=T.SUB).pack(side="left", padx=6)
+        T.ghost(self.cat_move, "◀", lambda: self.move_folder(-1), width=34, height=30).pack(side="left", padx=2)
+        T.ghost(self.cat_move, "▶", lambda: self.move_folder(1), width=34, height=30).pack(side="left", padx=2)
+        self.catbar = ctk.CTkFrame(cb, fg_color="transparent")
+        self.catbar.pack(side="left", fill="x", expand=True)
+        self.cat_btns = []
+        self.cat_drag = None
+        self._draw_cats()
         self.msg = ctk.CTkLabel(self, text="", font=T.font(13, True), text_color=T.RED, anchor="w", height=20)
         self.msg.pack(fill="x", padx=24)
 
@@ -191,6 +222,9 @@ class EditorWindow(ctk.CTkToplevel):
         self.insp.pack(side="left", fill="both", expand=True)
 
         self.bind("<Control-z>", lambda e: self.undo())
+        for key, d in (("<Control-plus>", 0.1), ("<Control-equal>", 0.1), ("<Control-minus>", -0.1),
+                       ("<Control-KP_Add>", 0.1), ("<Control-KP_Subtract>", -0.1), ("<Control-0>", None)):
+            self.bind(key, lambda e, d=d: self.set_zoom(d))
         self.bind("<space>", self._space)
         self.bind("<Configure>", self._on_resize, add="+")
         self.bind("<Delete>", lambda e: self._delete_key(e))
@@ -227,9 +261,24 @@ class EditorWindow(ctk.CTkToplevel):
             self.after_cancel(self._scale_job)
         self._scale_job = self.after(300, self._rescale)
 
+    def set_zoom(self, delta):
+        """화면 크기: delta=±0.1, None이면 100%로."""
+        z = 1.0 if delta is None else round((self.user_zoom + delta) * 10) / 10
+        z = min(ZOOM_MAX, max(ZOOM_MIN, z))
+        self.user_zoom = z
+        self.zoom_lbl.configure(text=f"{round(z * 100)}%")
+        try:
+            self.master.cfg["ui_zoom"] = z
+            self.master.save_cfg()
+        except Exception:
+            pass
+        self._rescale()
+
     def _rescale(self):
         self._scale_job = None
         k = T.fit_scale(self, 1360, 900, hi=2.0)
+        if k:
+            k = round(k * self.user_zoom * 20) / 20
         if not k or abs(k - self.ui) < 0.01:
             return
         old = self.ui
@@ -287,13 +336,97 @@ class EditorWindow(ctk.CTkToplevel):
         self.data[f].update(shots=shots, unused=unused, dirty=True)
         self.v_folder.set(f.name)
         self.cur_shot, self.sel = cs, None
+        self._draw_cats()
         self.refresh()
 
     def _switch_folder(self):
         if self.playing:
             self.stop()
         self.cur_shot, self.sel = 0, None
+        self._draw_cats()
         self.refresh()
+
+    # ================= 카테고리 순서 =================
+    def _draw_cats(self):
+        for b in self.cat_btns:
+            b.destroy()
+        self.cat_btns = []
+        cur = self.v_folder.get()
+        for i, f in enumerate(self.folders):
+            on = f.name == cur
+            b = ctk.CTkButton(self.catbar, text=f.name, height=32, corner_radius=16,
+                              width=max(60, 13 * len(f.name) + 30), font=T.font(13, on),
+                              fg_color=T.BLUE if on else "#F1F3F5", hover_color=T.BLUE_H if on else "#E4E7EB",
+                              text_color="#FFFFFF" if on else T.TEXT, border_width=2, border_color=T.BG)
+            b.pack(side="left", padx=3, pady=2)
+            b.folder_index = i
+            for w in (b, b._canvas, b._text_label):
+                if w is None:
+                    continue
+                w.bind("<ButtonPress-1>", lambda e, i=i: self._cat_press(e, i))
+                w.bind("<B1-Motion>", self._cat_motion)
+                w.bind("<ButtonRelease-1>", self._cat_release)
+            self.cat_btns.append(b)
+        if len(self.folders) < 2:
+            self.cat_move.pack_forget()
+
+    def _cat_at(self, x_root, y_root):
+        w = self.winfo_containing(x_root, y_root)
+        while w is not None:
+            if hasattr(w, "folder_index"):
+                return w.folder_index
+            w = getattr(w, "master", None)
+        return None
+
+    def _cat_press(self, e, i):
+        self.cat_drag = dict(i=i, x=e.x_root, moved=False, over=None)
+
+    def _cat_motion(self, e):
+        d = self.cat_drag
+        if not d:
+            return
+        if abs(e.x_root - d["x"]) > 8:
+            d["moved"] = True
+            self.configure(cursor="sb_h_double_arrow")
+        if d["moved"]:
+            j = self._cat_at(e.x_root, e.y_root)
+            if j != d["over"]:
+                if d["over"] is not None and d["over"] < len(self.cat_btns):
+                    self.cat_btns[d["over"]].configure(border_color=T.BG)
+                d["over"] = j
+                if j is not None and j != d["i"]:
+                    self.cat_btns[j].configure(border_color=T.GREEN)
+
+    def _cat_release(self, e):
+        d, self.cat_drag = self.cat_drag, None
+        self.configure(cursor="")
+        if not d:
+            return
+        if not d["moved"]:
+            name = self.folders[d["i"]].name
+            if name != self.v_folder.get():
+                self.v_folder.set(name)
+                self._switch_folder()
+            return
+        j = self._cat_at(e.x_root, e.y_root)
+        if j is None or j == d["i"]:
+            self._draw_cats()
+            return
+        self._reorder(d["i"], j)
+
+    def move_folder(self, step):
+        i = next((n for n, f in enumerate(self.folders) if f.name == self.v_folder.get()), None)
+        if i is None or not 0 <= i + step < len(self.folders):
+            return
+        self._reorder(i, i + step)
+
+    def _reorder(self, i, j):
+        f = self.folders.pop(i)
+        self.folders.insert(j, f)
+        core.save_order(self.root_dir, [x.name for x in self.folders])
+        self._draw_cats()
+        self.warn(f"'{f.name}'을(를) {j + 1}번째로 옮겼어요. 전체 영상도 이 순서로 이어져요.", ok=True)
+        self.after(3000, lambda: self.warn(""))
 
     # 자리(pos): ("cell", 샷, 칸, j) | ("video", 샷, i) | ("single", 샷) | ("tray", i) | ("tray_end",)
     def get(self, pos):
