@@ -176,7 +176,13 @@ class EditorWindow(ctk.CTkToplevel):
         T.ghost(self.cat_move, "▶", lambda: self.move_folder(1), width=34, height=30).pack(side="left", padx=2)
         self.catbar = ctk.CTkFrame(cb, fg_color="transparent")
         self.catbar.pack(side="left", fill="x", expand=True)
-        self.cat_btns = []
+        self.catrow = cb
+        self.evrow = ctk.CTkFrame(self, fg_color="transparent")     # 월 › 행사 구조일 때 고른 월의 행사들
+        ctk.CTkLabel(self.evrow, text="행사", font=T.font(13, True), text_color=T.SUB, width=54, anchor="w").pack(
+            side="left", padx=(0, 8))
+        self.evbar = ctk.CTkFrame(self.evrow, fg_color="transparent")
+        self.evbar.pack(side="left", fill="x", expand=True)
+        self.cat_btns = {}
         self.cat_drag = None
         self._draw_cats()
         self.msg = ctk.CTkLabel(self, text="", font=T.font(13, True), text_color=T.RED, anchor="w", height=20)
@@ -276,6 +282,8 @@ class EditorWindow(ctk.CTkToplevel):
 
     def _rescale(self):
         self._scale_job = None
+        if self.evrow.winfo_ismapped() and abs(self.winfo_width() - self._cat_w) > 20:
+            self._draw_cats()                      # 창 폭이 바뀌면 행사 버튼 줄도 다시 나눔
         k = T.fit_scale(self, 1360, 900, hi=2.0)
         if k:
             k = round(k * self.user_zoom * 20) / 20
@@ -303,7 +311,7 @@ class EditorWindow(ctk.CTkToplevel):
                 if s["kind"] == "grid":
                     s["cells"] = core.grid_cells(s)
             # 샷 글자: 처음엔 첫 샷에 폴더 제목 (예전 구성의 '제목 위치'도 그대로 옮겨 옴)
-            title = core.CAPTION_TEXTS.get(f.name) or f.name
+            title = core.folder_title(f.name)
             explicit = any("caption" in s for s in shots)
             for n, s in enumerate(shots):
                 if "text" not in s:
@@ -347,39 +355,86 @@ class EditorWindow(ctk.CTkToplevel):
         self.refresh()
 
     # ================= 카테고리 순서 =================
+    def month(self, f):
+        """이 폴더에서 월이 새로 시작되면 그 월 글자 (카테고리 순서를 바꾸면 따라 바뀜)."""
+        return core.month_starts([x.name for x in self.folders]).get(f.name)
+
+    def corner(self, i):
+        """i번째 샷 오른쪽 위에 나올 월 글자."""
+        f, d = self.cur()
+        return core.corner_texts(d["shots"], self.month(f))[i]
+
+    def _chip(self, parent, text, on, press):
+        b = ctk.CTkButton(parent, text=text, height=32, corner_radius=16,
+                          width=max(60, 13 * len(text) + 30), font=T.font(13, on),
+                          fg_color=T.BLUE if on else "#F1F3F5", hover_color=T.BLUE_H if on else "#E4E7EB",
+                          text_color="#FFFFFF" if on else T.TEXT, border_width=2, border_color=T.BG)
+        for w in (b, b._canvas, b._text_label):
+            if w is None:
+                continue
+            w.bind("<ButtonPress-1>", press)
+            w.bind("<B1-Motion>", self._cat_motion)
+            w.bind("<ButtonRelease-1>", self._cat_release)
+        b.pack(side="left", padx=3, pady=2)
+        return b
+
     def _draw_cats(self):
-        for b in self.cat_btns:
-            b.destroy()
-        self.cat_btns = []
+        for w in self.catbar.winfo_children() + self.evbar.winfo_children():
+            w.destroy()
+        self.cat_btns, self._cat_w = {}, self.winfo_width()
         cur = self.v_folder.get()
+        cur_g = core.split_cat(cur)[0]
+        groups = []
+        for f in self.folders:
+            g = core.split_cat(f.name)[0]
+            if g and g not in groups:
+                groups.append(g)
+        # 월 › 행사 구조면 윗줄 = 월(그리고 월 없는 폴더), 아랫줄 = 고른 월의 행사
+        line, used, seen = None, 0, set()
+        room = max(700, self.winfo_width() / self.k if self.winfo_width() > 50 else 1360) - 150
+        evs = [core.split_cat(f.name)[1] for f in self.folders if cur_g and core.split_cat(f.name)[0] == cur_g]
+
+        def cut(t, n):
+            return t if len(t) <= n else t[:n - 1] + "…"
+        # 한 줄에 다 들어가게 이름을 줄임 (7글자까지, 그래도 넘치면 다음 줄로)
+        most = next((n for n in range(24, 7, -1) if sum(max(60, 13 * len(cut(t, n)) + 30) + 6 for t in evs) <= room), 7)
         for i, f in enumerate(self.folders):
-            on = f.name == cur
-            b = ctk.CTkButton(self.catbar, text=f.name, height=32, corner_radius=16,
-                              width=max(60, 13 * len(f.name) + 30), font=T.font(13, on),
-                              fg_color=T.BLUE if on else "#F1F3F5", hover_color=T.BLUE_H if on else "#E4E7EB",
-                              text_color="#FFFFFF" if on else T.TEXT, border_width=2, border_color=T.BG)
-            b.pack(side="left", padx=3, pady=2)
-            b.folder_index = i
-            for w in (b, b._canvas, b._text_label):
-                if w is None:
-                    continue
-                w.bind("<ButtonPress-1>", lambda e, i=i: self._cat_press(e, i))
-                w.bind("<B1-Motion>", self._cat_motion)
-                w.bind("<ButtonRelease-1>", self._cat_release)
-            self.cat_btns.append(b)
+            g, ev = core.split_cat(f.name)
+            if g and g not in seen:
+                seen.add(g)
+                b = self._chip(self.catbar, core.group_title(g), g == cur_g, lambda e, g=g: self._cat_press(e, ("g", g)))
+                b.cat_key = ("g", g)
+                self.cat_btns[b.cat_key] = b
+            if g and g != cur_g:
+                continue
+            text = f.name if not g else cut(ev, most)
+            parent = self.catbar
+            if g:                                  # 행사 이름이 길거나 많으면 다음 줄로
+                need = max(60, 13 * len(text) + 30) + 6
+                if line is None or used + need > room:
+                    line, used = ctk.CTkFrame(self.evbar, fg_color="transparent"), 0
+                    line.pack(fill="x")
+                parent, used = line, used + need
+            b = self._chip(parent, text, f.name == cur, lambda e, i=i: self._cat_press(e, ("f", i)))
+            b.cat_key = ("f", i)
+            self.cat_btns[b.cat_key] = b
+        if groups:
+            self.evrow.pack(fill="x", padx=20, pady=(0, 4), after=self.catrow)
+        else:
+            self.evrow.pack_forget()
         if len(self.folders) < 2:
             self.cat_move.pack_forget()
 
     def _cat_at(self, x_root, y_root):
         w = self.winfo_containing(x_root, y_root)
         while w is not None:
-            if hasattr(w, "folder_index"):
-                return w.folder_index
+            if hasattr(w, "cat_key"):
+                return w.cat_key
             w = getattr(w, "master", None)
         return None
 
-    def _cat_press(self, e, i):
-        self.cat_drag = dict(i=i, x=e.x_root, moved=False, over=None)
+    def _cat_press(self, e, key):
+        self.cat_drag = dict(i=key, x=e.x_root, moved=False, over=None)
 
     def _cat_motion(self, e):
         d = self.cat_drag
@@ -391,10 +446,10 @@ class EditorWindow(ctk.CTkToplevel):
         if d["moved"]:
             j = self._cat_at(e.x_root, e.y_root)
             if j != d["over"]:
-                if d["over"] is not None and d["over"] < len(self.cat_btns):
+                if d["over"] in self.cat_btns:
                     self.cat_btns[d["over"]].configure(border_color=T.BG)
                 d["over"] = j
-                if j is not None and j != d["i"]:
+                if j in self.cat_btns and self._can_reorder(d["i"], j):
                     self.cat_btns[j].configure(border_color=T.GREEN)
 
     def _cat_release(self, e):
@@ -403,29 +458,85 @@ class EditorWindow(ctk.CTkToplevel):
         if not d:
             return
         if not d["moved"]:
-            name = self.folders[d["i"]].name
+            kind, v = d["i"]
+            if kind == "g":                        # 월을 누르면 그 달의 첫 행사
+                if v == core.split_cat(self.v_folder.get())[0]:
+                    return
+                name = next(f.name for f in self.folders if core.split_cat(f.name)[0] == v)
+            else:
+                name = self.folders[v].name
             if name != self.v_folder.get():
                 self.v_folder.set(name)
                 self._switch_folder()
             return
         j = self._cat_at(e.x_root, e.y_root)
-        if j is None or j == d["i"]:
+        if not self._can_reorder(d["i"], j):
             self._draw_cats()
             return
         self._reorder(d["i"], j)
 
-    def move_folder(self, step):
-        i = next((n for n, f in enumerate(self.folders) if f.name == self.v_folder.get()), None)
-        if i is None or not 0 <= i + step < len(self.folders):
-            return
-        self._reorder(i, i + step)
+    def _blocks(self):
+        """윗줄 순서 단위: 같은 월끼리 한 덩어리, 월 없는 폴더는 하나씩 [(열쇠, [폴더…])]."""
+        out = []
+        for f in self.folders:
+            g = core.split_cat(f.name)[0]
+            key = g or f
+            hit = next((b for b in out if b[0] == key), None)
+            if hit:
+                hit[1].append(f)
+            else:
+                out.append((key, [f]))
+        return out
 
-    def _reorder(self, i, j):
-        f = self.folders.pop(i)
-        self.folders.insert(j, f)
+    def _block_of(self, key):
+        """카테고리 버튼 → (덩어리 번호, 덩어리 안 번호 또는 None=월 전체)."""
+        kind, v = key
+        f = None if kind == "g" else self.folders[v]
+        for n, (k, fs) in enumerate(self._blocks()):
+            if kind == "g" and k == v:
+                return n, None
+            if f is not None and f in fs:
+                return n, (fs.index(f) if core.split_cat(f.name)[0] else None)
+
+    def _can_reorder(self, a, b):
+        if a is None or b is None or a == b:
+            return False
+        (na, ia), (nb, ib) = self._block_of(a), self._block_of(b)
+        if ia is not None or ib is not None:       # 행사는 같은 달 안에서만
+            return na == nb and ia is not None and ib is not None
+        return True
+
+    def move_folder(self, step):
+        """고른 행사(또는 카테고리)를 한 칸 앞/뒤로. 행사는 같은 달 안에서."""
+        i = next((n for n, f in enumerate(self.folders) if f.name == self.v_folder.get()), None)
+        if i is None:
+            return
+        bl = self._blocks()
+        n, k = self._block_of(("f", i))
+        if k is not None:
+            if 0 <= k + step < len(bl[n][1]):
+                self._reorder(("f", i), ("f", self.folders.index(bl[n][1][k + step])))
+        elif 0 <= n + step < len(bl):
+            key, fs = bl[n + step]
+            self._reorder(("f", i), ("g", key) if isinstance(key, str) else ("f", self.folders.index(fs[0])))
+
+    def _reorder(self, a, b):
+        bl = self._blocks()
+        (na, ia), (nb, ib) = self._block_of(a), self._block_of(b)
+        if ia is not None:
+            fs = bl[na][1]
+            f = fs.pop(ia)
+            fs.insert(ib, f)
+            name, pos = core.split_cat(f.name)[1], ib
+        else:
+            x = bl.pop(na)
+            bl.insert(nb, x)
+            name, pos = core.group_title(x[0]) if isinstance(x[0], str) else x[0].name, nb
+        self.folders = [f for _, fs in bl for f in fs]
         core.save_order(self.root_dir, [x.name for x in self.folders])
+        self.refresh()                             # 월 글자 자리도 새 순서에 맞게
         self._draw_cats()
-        self.warn(f"'{f.name}'을(를) {j + 1}번째로 옮겼어요. 전체 영상도 이 순서로 이어져요.", ok=True)
+        self.warn(f"'{name}'을(를) {pos + 1}번째로 옮겼어요. 전체 영상도 이 순서로 이어져요.", ok=True)
         self.after(3000, lambda: self.warn(""))
 
     # 자리(pos): ("cell", 샷, 칸, j) | ("video", 샷, i) | ("single", 샷) | ("tray", i) | ("tray_end",)
@@ -573,6 +684,17 @@ class EditorWindow(ctk.CTkToplevel):
         self.cur()[1]["dirty"] = True
         self._draw_timeline()
 
+    def set_corner(self, i, text, record=True):
+        """i번째 샷 오른쪽 위 글자(월) 직접 바꾸기 (빈 글자 = 없음)."""
+        sh = self.shots()
+        if not (0 <= i < len(sh)) or self.corner(i) == text.strip():
+            return
+        if record:
+            self.snapshot()
+        sh[i]["text2"] = text.strip()
+        self.cur()[1]["dirty"] = True
+        self._draw_timeline()
+
     def move_text(self, i, j):
         """타임라인에서 글자 표시를 끌어 다른 샷으로 옮김 (그 샷에 글자가 있으면 서로 바꿈)."""
         sh = self.shots()
@@ -580,6 +702,7 @@ class EditorWindow(ctk.CTkToplevel):
             return self._draw_timeline()
         self.snapshot()
         sh[i]["text"], sh[j]["text"] = sh[j].get("text") or "", sh[i].get("text") or ""
+        sh[i]["text2"], sh[j]["text2"] = sh[j].get("text2"), sh[i].get("text2")     # 월 글자도 같이
         self.cur_shot, self.sel = j, None
         self.warn(f"글자를 #{j + 1} 샷으로 옮겼어요.", ok=True)
         self.refresh()
@@ -678,9 +801,11 @@ class EditorWindow(ctk.CTkToplevel):
         fx = T.card(row)
         fx.configure(fg_color=PANEL)
         fx.pack(side="left", fill="both", expand=True, padx=(14, 0))
-        ctk.CTkLabel(fx, text="전환 효과", font=T.font(15, True), text_color=T.TEXT, anchor="w").pack(fill="x", padx=16, pady=(12, 2))
-        ctk.CTkLabel(fx, text="이 샷에만 적용 · '기본'은 메인 화면 설정을 따라요", font=T.font(12), text_color=T.SUB,
-                     anchor="w").pack(fill="x", padx=16, pady=(0, 6))
+        r = ctk.CTkFrame(fx, fg_color="transparent")
+        r.pack(fill="x", padx=16, pady=(12, 4))
+        ctk.CTkLabel(r, text="전환 효과", font=T.font(15, True), text_color=T.TEXT).pack(side="left")
+        ctk.CTkLabel(r, text="이 샷에만 적용 · '기본'은 메인 화면 설정을 따라요", font=T.font(12), text_color=T.SUB).pack(
+            side="left", padx=10)
         cur = s.get("fx") or {}
         rows = [("in", "시작 (나타날 때)"), ("out", "끝 (사라질 때)")]
         if s["kind"] == "grid" and s["k"] > 1:
@@ -708,12 +833,13 @@ class EditorWindow(ctk.CTkToplevel):
         has = bool((s.get("text") or "").strip())
         v_on = tk.BooleanVar(value=has)
         v_txt = tk.StringVar(value=s.get("text") or "")
-        ent = ctk.CTkEntry(fx, textvariable=v_txt, height=36, font=T.font(14), corner_radius=10, border_color=T.LINE,
+        tr = ctk.CTkFrame(fx, fg_color="transparent")
+        ent = ctk.CTkEntry(tr, textvariable=v_txt, height=36, font=T.font(14), corner_radius=10, border_color=T.LINE,
                            fg_color=T.CARD, placeholder_text="제목이나 넣고 싶은 글자 (예: 1일차, 입단식, 감사합니다)")
 
         def toggle():
             if v_on.get():
-                v_txt.set(v_txt.get() or core.CAPTION_TEXTS.get(f.name) or f.name)
+                v_txt.set(v_txt.get() or core.folder_title(f.name) or f.name)
                 ent.focus_set()
             else:
                 v_txt.set("")
@@ -732,9 +858,23 @@ class EditorWindow(ctk.CTkToplevel):
             self._txt_job = self.after(500, commit)
             self.set_text(i, v_txt.get(), record=first)   # 한 번 고치는 동안은 되돌리기 1번으로
         T.switch(r, v_on, command=toggle).pack(side="right")
-        ent.pack(fill="x", padx=16, pady=(6, 2))
+        tr.pack(fill="x", padx=16, pady=(6, 2))
+        monthly = bool(core.split_cat(f.name)[0])
+        if monthly:                                # 월 › 행사 구조: 제목 반대쪽 위에 나올 월 글자
+            v_mon = tk.StringVar(value=self.corner(i))
+            ctk.CTkEntry(tr, textvariable=v_mon, width=80, height=36, font=T.font(14), corner_radius=10,
+                         border_color=T.LINE, fg_color=T.CARD, justify="center").pack(side="right", padx=(6, 0))
+            ctk.CTkLabel(tr, text="월", font=T.font(13), text_color=T.SUB).pack(side="right", padx=(10, 0))
+            once = []                              # 이 칸을 고치는 동안은 되돌리기 1번으로
+
+            def typed2(*_):
+                self.set_corner(i, v_mon.get(), record=not once)
+                once.append(1)
+            v_mon.trace_add("write", typed2)
+        ent.pack(side="left", fill="x", expand=True)
         v_txt.trace_add("write", typed)
-        ctk.CTkLabel(fx, text="여러 샷에 넣을 수 있어요 · 타임라인의 노란 T 표시를 끌면 다른 샷으로 옮겨져요\n"
+        ctk.CTkLabel(fx, text="왼쪽은 행사 이름, 오른쪽은 월 · 노란 T 표시를 끌면 둘 다 다른 샷으로 옮겨져요" if monthly else
+                              "여러 샷에 넣을 수 있어요 · 타임라인의 노란 T 표시를 끌면 다른 샷으로 옮겨져요\n"
                               "글꼴·크기·위치는 메인 화면의 [자막 꾸미기]에서 정해요",
                      font=T.font(11), text_color=T.SUB, anchor="w", justify="left").pack(fill="x", padx=16)
         ctk.CTkFrame(fx, height=8, fg_color="transparent").pack()
@@ -830,8 +970,9 @@ class EditorWindow(ctk.CTkToplevel):
                 c.create_image(x0 + 4, y0 + 4, image=ph, anchor="nw", tags=(tag, "block"))
             label = f"#{i + 1} " + ("한장" if s["kind"] != "grid" else ("가로" if s["orient"] == "H" else "세로") + f"×{s['k']}")
             c.create_text(x0 + 6, y1 - 11, text=label, anchor="w", fill=T.TEXT, font=(T.FAMILY, self.fs(9), "bold"), tags=(tag, "block"))
-            if (s.get("text") or "").strip():       # 글자 표시 (끌어서 다른 샷으로 옮기기)
-                title = s["text"].strip()[:10]
+            words = [x for x in ((s.get("text") or "").strip()[:10], self.corner(i)) if x]
+            if words:                               # 글자 표시 (끌어서 다른 샷으로 옮기기)
+                title = " · ".join(words)
                 fnt = (T.FAMILY, self.fs(9), "bold")
                 tw_ = len(title) * self.fs(9) * 1.1 + 26
                 c.create_rectangle(x0 + 4, y0 + 4, x0 + 4 + tw_, y0 + 4 + 20 * self.k, fill="#FFD43B", outline="#E0A800",
@@ -1178,7 +1319,7 @@ class EditorWindow(ctk.CTkToplevel):
         else:
             body = (str(s["item"].path), s.get("motion"))
         cap = (s.get("text") or "").strip() or None
-        return (str(f), s["kind"], body, tuple(sorted((s.get("fx") or {}).items(), key=str)), self.pvw, cap)
+        return (str(f), s["kind"], body, tuple(sorted((s.get("fx") or {}).items(), key=str)), self.pvw, cap, self.corner(i))
 
     def _render(self, i, then=None):
         """i번째 샷 미리보기 프레임을 뒤에서 만들어 두기."""
@@ -1195,8 +1336,8 @@ class EditorWindow(ctk.CTkToplevel):
                 self.after(150, lambda: self._render(i, then))
             return
         self.rendering.add(key)
-        shot = dict(sh[i])
-        cap = key[-1]
+        shot = dict(sh[i], text2=key[-1])
+        cap = key[-2]
 
         def work():
             frames, err = None, None

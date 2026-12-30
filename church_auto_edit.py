@@ -497,6 +497,54 @@ def unique_dest(d, name):
 # ------------------------- 1. 카테고리별 정리 -------------------------
 UNSURE = "_날짜확인필요"
 
+# ------------------------------- 월·행사별 (두 단계 폴더) -------------------------------
+# 받은 자료가 '01월/목장 대심방/사진' 구조면 결과 폴더는 '01월__목장 대심방' 하나로 만들고, 이름에서 월과 행사를 다시 읽음
+GROUP_SEP = "__"
+NO_EVENT = "기타"               # 월 폴더 바로 안에 있던 파일 (행사 이름 자막 없음, 그 달의 맨 뒤)
+
+
+def split_cat(name):
+    """결과 폴더 이름 → (월, 행사). 한 단계 폴더면 (None, 이름)."""
+    g, sep, ev = str(name).partition(GROUP_SEP)
+    return (g, ev) if sep and g and ev and not g.startswith("_") else (None, str(name))
+
+
+def group_title(g):
+    """오른쪽 위에 나올 글자: 01월 → 1월."""
+    return re.sub(r"^0+(?=\d)", "", g.strip())
+
+
+def folder_title(name):
+    """폴더의 제목 자막: 편집에서 정한 글자 → 행사 이름(앞의 정렬용 번호 '1. '은 뺌) → 폴더 이름."""
+    if CAPTION_TEXTS.get(name):
+        return CAPTION_TEXTS[name]
+    g, ev = split_cat(name)
+    if g is None:
+        return name
+    return "" if ev == NO_EVENT else re.sub(r"^\d+\.\s+", "", ev)
+
+
+def month_starts(names):
+    """영상 순서대로 놓인 폴더 이름 → {폴더 이름: 월 글자}. 월이 새로 시작되는 폴더만."""
+    out, prev = {}, None
+    for n in names:
+        g = split_cat(n)[0]
+        if g and g != prev:
+            out[n] = group_title(g)
+        prev = g
+    return out
+
+
+def looks_monthly(src):
+    """받은 자료가 '월 폴더 › 행사 폴더' 구조인지."""
+    try:
+        subs = [p for p in Path(src).iterdir() if p.is_dir() and not p.name.startswith((".", "_"))]
+        months = [p for p in subs if re.match(r"^\s*(\d{4}\s*년\s*)?\d{1,2}\s*월", p.name)]
+        return bool(months) and len(months) * 2 > len(subs) and any(
+            q.is_dir() and not q.name.startswith(".") for p in months for q in p.iterdir())
+    except OSError:
+        return False
+
 
 def cmd_organize(src, out, by="date", label_fmt="{n}일차"):
     """label_fmt: {n}=일차 번호, {m}=월, {d}=일, {date}=YYYY-MM-DD"""
@@ -521,7 +569,9 @@ def cmd_organize(src, out, by="date", label_fmt="{n}일차"):
         when = {}
         for p in files:
             rel = p.relative_to(src).parts
-            if len(rel) > 1:
+            if len(rel) > 1 and by == "folder2":      # 월/행사/… → '월__행사'
+                rows.append((p, rel[0] + GROUP_SEP + (rel[1] if len(rel) > 2 else NO_EVENT), ""))
+            elif len(rel) > 1:
                 rows.append((p, rel[0], ""))
             else:
                 loose.append(p)
@@ -2246,11 +2296,26 @@ def slot_rects(orient):
     return [(i, rects[i]) for i in GRID3_ORDER]
 
 
-def timeline(shots, caption=None):
+def corner_texts(shots, month=None):
+    """샷마다 오른쪽(제목 반대쪽) 위에 나올 월 글자. 직접 정한 글자(text2)가 우선,
+    아니면 제목이 있는 첫 샷에 월을 함께 넣음 (제목을 다른 샷으로 옮기면 월도 따라감)."""
+    auto = next((i for i, s in enumerate(shots) if (s.get("text") or "").strip()), 0)
+    return [(s["text2"] if s.get("text2") is not None else (month or "") if i == auto else "").strip()
+            for i, s in enumerate(shots)]
+
+
+def timeline(shots, caption=None, month=None):
     """샷 목록 → 클립 목록. track 1~4, start/end(프레임), head/tail: black|cut."""
     clips, t, rows = [], 0, []
     # 제목(세션 자막)이 들어갈 샷: 편집 화면에서 정했으면(caption 표시) 그 샷, 아니면 첫 샷
     explicit = any("caption" in s or "text" in s for s in shots)
+    corners = corner_texts(shots, month) if CAPTION else [""] * len(shots)
+
+    def add_corner(no, st, en, it, bh):      # 월 글자: 제목과 따로 움직일 수 있게 V7 트랙에
+        if corners[no - 1]:
+            clips.append(dict(track=7, start=st, end=en, item=it, kind="overlay", head="black", tail="black",
+                              rect=(0, 0, W, H), shot=no, caption=corners[no - 1], corner=True,
+                              name=f"월_{corners[no - 1]}", bh=bh))
     for no, s in enumerate(shots, 1):
         # 샷 글자: 편집 화면에서 샷마다 넣은 글자(text) → 없으면 예전 방식(첫 샷에 폴더 제목)
         if "text" in s:
@@ -2281,6 +2346,7 @@ def timeline(shots, caption=None):
                 clips.append(dict(track=6, start=t, end=t + dur, item=it, kind="overlay", head="black",
                                   tail="black", rect=(0, 0, W, H), shot=no, caption=cap, name=f"자막_{cap}",
                                   bh=0 if portrait else None))
+            add_corner(no, t, t + dur, it, 0 if portrait else None)
             rows.append([no, ("한장샷" if s["kind"] == "single" else "한장샷(영상)") + (" 환기용" if s.get("breather") else ""),
                          tc(t), "전체", it.name, s.get("motion") or ""])
             s["start"], s["end"] = t, t + dur
@@ -2333,8 +2399,9 @@ def timeline(shots, caption=None):
                 rows.append([no, f"{label} 연속x{k} ({j0 + 1}/{k})", tc(st), slot_name(sid), it.name,
                              f"묶음{it.group}" if it.group else ""])
         sec_end = max([c["end"] for c in clips[-n_added:]] + [t + 1]) if n_added else t + 1
+        it0 = (vids or photos or [None])[0]
+        add_corner(no, t, sec_end, it0, 0)
         if has_cap:            # 연속샷 위 제목: 검은 여백이 없으니 화면 안쪽에 테두리 글씨로
-            it0 = (vids or photos or [None])[0]
             clips.append(dict(track=6, start=t, end=sec_end, item=it0, kind="overlay", head="black",
                               tail="black", rect=(0, 0, W, H), shot=no, caption=txt, name=f"자막_{txt}", bh=0))
         s["start"], s["end"] = t, sec_end
@@ -2371,7 +2438,7 @@ def prepare_preview(clips, scale=0.5):
             x, y, w, h = c["rect"]
             c["preview_crop"] = smart_crop(small(it.path), max(2, int(w * scale)), max(2, int(h * scale)), it.a.get("faces"))
         elif c["kind"] == "overlay":
-            c["preview_overlay"] = make_overlay(c["caption"], c.get("bh"))
+            c["preview_overlay"] = make_overlay(c["caption"], c.get("bh"), c.get("corner"))
         elif c["kind"] == "single":
             im = small(it.path)
             sw, sh = int(W * scale * SINGLE_RENDER), int(H * scale * SINGLE_RENDER)
@@ -2482,11 +2549,11 @@ def prepare_assets(clips, outdir):
             c["preview_crop"] = crop
             c["asset_wh"] = (W, H)
         elif c["kind"] == "overlay":
-            key = (c["caption"] or "", c.get("bh"))
+            key = (c["caption"] or "", c.get("bh"), bool(c.get("corner")))
             if key not in overlays:
-                img = make_overlay(c["caption"], c.get("bh"))
+                img = make_overlay(c["caption"], c.get("bh"), c.get("corner"))
                 safe = "".join(ch if ch.isalnum() or ch in " _-·" else "_" for ch in key[0])[:40]
-                f = rd / (f"자막_{safe}{'_세로' if key[1] == 0 else ''}.png" if key[0] else "레터박스.png")
+                f = rd / (f"{'월' if key[2] else '자막'}_{safe}{'_세로' if key[1] == 0 else ''}.png" if key[0] else "레터박스.png")
                 img.save(f)
                 overlays[key] = (f, img)
             c["asset"], c["preview_overlay"] = overlays[key]
@@ -2527,7 +2594,7 @@ def letterbox_h():
     return max(0, int(round((H - W / LETTERBOX) / 2)))
 
 
-def make_overlay(caption, bh=None):
+def make_overlay(caption, bh=None, corner=False):
     """단독샷 위에 얹는 전체화면 투명 PNG: caption이 없으면 위아래 검은 여백, 있으면 자막 글자만."""
     img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
@@ -2536,7 +2603,7 @@ def make_overlay(caption, bh=None):
         d.rectangle([0, 0, W, bh - 1], fill=(0, 0, 0, 255))
         d.rectangle([0, H - bh, W, H], fill=(0, 0, 0, 255))
     if caption:
-        draw_caption(img, caption, bh)
+        draw_caption(img, caption, bh, corner=corner)
     return img
 
 
@@ -2604,8 +2671,9 @@ def _hex_rgb(c):
         return (255, 255, 255)
 
 
-def caption_box(text, bh=None, scale=1.0):
-    """자막이 놓일 자리 (x, y, 글자폭, 글자높이, 글꼴, bbox 위쪽 보정) — 1080p 기준 좌표 × scale."""
+def caption_box(text, bh=None, scale=1.0, corner=False):
+    """자막이 놓일 자리 (x, y, 글자폭, 글자높이, 글꼴, bbox 위쪽 보정) — 1080p 기준 좌표 × scale.
+    corner=True면 제목의 좌우 반대쪽 (월 글자). 가로 위치 조정도 좌우 대칭으로."""
     if bh is None:
         bh = letterbox_h()
     f = caption_font(max(6, int(round(CAPTION_SIZE * scale))))
@@ -2620,14 +2688,17 @@ def caption_box(text, bh=None, scale=1.0):
     top = CAPTION_POS.startswith("상단")
     band = bhs if bhs >= th + 20 * scale else int(h * 0.14)      # 여백이 없거나 좁으면 화면 안쪽에
     y = (band - th) / 2 if top else h - band + (band - th) / 2
-    x = margin if "왼" in CAPTION_POS else (w - tw) / 2 if "중앙" in CAPTION_POS else w - margin - tw
-    return x + CAPTION_DX * scale, y + CAPTION_DY * scale, tw, th, f, y0, ws, sp
+    side, dx = ("왼" if "왼" in CAPTION_POS else "중앙" if "중앙" in CAPTION_POS else "오른"), CAPTION_DX
+    if corner:
+        side, dx = ("왼", -dx) if side == "오른" else ("오른", -dx if side == "왼" else 0)
+    x = margin if side == "왼" else (w - tw) / 2 if side == "중앙" else w - margin - tw
+    return x + dx * scale, y + CAPTION_DY * scale, tw, th, f, y0, ws, sp
 
 
-def draw_caption(img, text, bh=None, scale=1.0):
+def draw_caption(img, text, bh=None, scale=1.0, corner=False):
     """img(RGBA 또는 RGB)에 자막을 그림. 자간·크기·위치·색·그림자 설정 반영."""
     d = ImageDraw.Draw(img)
-    x, y, tw, th, f, y0, ws, sp = caption_box(text, bh, scale)
+    x, y, tw, th, f, y0, ws, sp = caption_box(text, bh, scale, corner)
     bhs = (letterbox_h() if bh is None else bh) * scale
     stroke = max(1, int(round(3 * scale))) if not (bhs >= th + 20 * scale) else 0   # 사진 위에 올라가면 테두리
     rgb = _hex_rgb(CAPTION_COLOR)
@@ -2858,7 +2929,7 @@ class Previewer:
                 self.cache[key] = np.asarray(c["preview_crop"].resize((w, h), Image.BILINEAR), np.float32)
             return self.cache[key]
         if c["kind"] == "overlay":
-            okey = ("ov", c["caption"])
+            okey = ("ov", c["caption"], c.get("bh"), bool(c.get("corner")))
             if okey not in self.cache:
                 self.cache[okey] = np.asarray(c["preview_overlay"].resize((w, h), Image.BILINEAR), np.float32)
             return self.cache[okey]
@@ -3107,6 +3178,8 @@ def save_plan(folder, shots, unused, edited=False):
             d["caption"] = bool(s["caption"])
         if "text" in s:
             d["text"] = s.get("text") or ""
+        if s.get("text2") is not None:
+            d["text2"] = s["text2"]
         out.append(d)
     data = dict(version=1, edited=bool(edited), shots=out, unused=[_rel(folder, x) for x in unused])
     (folder / PLAN_FILE).write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -3161,6 +3234,8 @@ def load_plan(folder):
             shots[-1]["caption"] = bool(d["caption"])
         if "text" in d and len(shots) > n_before:
             shots[-1]["text"] = d["text"] or ""
+        if d.get("text2") is not None and len(shots) > n_before:
+            shots[-1]["text2"] = d["text2"]
     unused = [idx[r] for r in data.get("unused", []) if r in idx and r not in used]
     used |= {_rel(folder, x) for x in unused}
     unused += sorted((it for r, it in idx.items() if r not in used), key=lambda it: it.time)
@@ -3196,7 +3271,7 @@ def cmd_plan_all(root, keep_edited=True):
 
 
 # ------------------------------- build -------------------------------
-def cmd_build(folder, preview=False, final=False, use_saved=False, breathers=None):
+def cmd_build(folder, preview=False, final=False, use_saved=False, breathers=None, month=None):
     folder = Path(folder)
     loaded = load_plan(folder) if use_saved else None
     # use_saved=True: 저장된 구성 사용 / "edited": 편집 화면에서 고친 구성만 사용 / False: 항상 새로 자동 구성
@@ -3211,7 +3286,7 @@ def cmd_build(folder, preview=False, final=False, use_saved=False, breathers=Non
     if not shots:
         log(f"  {folder.name}: 구성할 자료가 없습니다 (sort 먼저 실행했는지 확인)")
         return
-    clips, total, rows = timeline(shots, caption=CAPTION_TEXTS.get(folder.name) or folder.name)
+    clips, total, rows = timeline(shots, caption=folder_title(folder.name), month=month)
     out = folder / "_편집"
     if out.exists():
         shutil.rmtree(out)
@@ -3275,7 +3350,9 @@ def cmd_build_all(root, preview=False, final=False, use_saved=False):
     results = []
     for f in folders:
         log(f"[3] 샷 구성: {f.name}")
-        r = cmd_build(f, preview, final, use_saved, shares.get(f))
+        # 월 글자는 실제로 영상에 들어간 폴더 기준 (첫 행사에 쓸 사진이 없으면 다음 행사에서 월이 시작)
+        month = month_starts([r["name"] for r in results] + [f.name]).get(f.name)
+        r = cmd_build(f, preview, final, use_saved, shares.get(f), month)
         if r:
             results.append(r)
     if len(results) >= 2 or (results and folders[0] != root):
@@ -3308,8 +3385,14 @@ def subfolders(root):
         return [root]
     fs = sorted([p for p in root.iterdir() if p.is_dir() and not p.name.startswith(("_", "."))], key=natural_key)
     order = {n: i for i, n in enumerate(load_order(root))}
-    # 정한 순서가 있으면 그 순서대로, 새로 생긴 폴더는 뒤에 (이름순)
-    return sorted(fs, key=lambda p: (0, order[p.name]) if p.name in order else (1, 0))
+    # 정한 순서가 있으면 그 순서대로, 새로 생긴 폴더는 뒤에 (이름순). 월 폴더가 나뉜 경우 같은 달끼리 모으고 '기타'는 달의 맨 뒤
+    rank, first = {}, {}
+    for i, p in enumerate(fs):
+        g, ev = split_cat(p.name)
+        rank[p] = (0, order[p.name]) if p.name in order else (2 if g and ev == NO_EVENT else 1, i)
+        key = g or p
+        first[key] = min(first.get(key, (9, 0)), (0, rank[p][1]) if rank[p][0] == 0 else (1, i))
+    return sorted(fs, key=lambda p: (first[split_cat(p.name)[0] or p], rank[p]))
 
 
 def main():
@@ -3317,8 +3400,8 @@ def main():
     sp = ap.add_subparsers(dest="cmd", required=True)
     a = sp.add_parser("organize", help="받은 자료를 카테고리 폴더로 정리")
     a.add_argument("src"); a.add_argument("out")
-    a.add_argument("--by", choices=["date", "folder"], default="date",
-                   help="date=촬영 날짜별 N일차, folder=받은 하위폴더 이름(행사/주제) 그대로")
+    a.add_argument("--by", choices=["date", "folder", "folder2"], default="date",
+                   help="date=촬영 날짜별 N일차, folder=받은 하위폴더 이름(행사/주제) 그대로, folder2=월 폴더 › 행사 폴더 두 단계")
     b = sp.add_parser("sort", help="중복·흐림 제외 + 가로/세로/근접/전체 분류")
     b.add_argument("folder")
     c = sp.add_parser("build", help="샷 구성 → XML/순서표/스토리보드")
@@ -3327,7 +3410,7 @@ def main():
     c.add_argument("--use-saved", action="store_true", help="저장된(편집 화면에서 고친) _구성.json 사용")
     d = sp.add_parser("all", help="organize→sort→build 한 번에")
     d.add_argument("src"); d.add_argument("out")
-    d.add_argument("--by", choices=["date", "folder"], default="date")
+    d.add_argument("--by", choices=["date", "folder", "folder2"], default="date")
     d.add_argument("--loose", choices=["breather", "date"], default="breather",
                    help="folder 방식에서 폴더 밖 파일: breather=모든 영상에 환기용, date=날짜 같은 폴더로")
     d.add_argument("--preview", action="store_true")
@@ -3339,6 +3422,9 @@ def main():
         apply_settings(loose_mode=args.loose)
     if getattr(args, "no_pair", False):
         apply_settings(video_pair=False)
+
+    if getattr(args, "by", None) == "folder2":
+        apply_settings(caption_pos="상단 왼쪽")
 
     if args.cmd == "organize":
         log("[1] 카테고리별 정리"); cmd_organize(args.src, args.out, args.by)
