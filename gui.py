@@ -24,7 +24,7 @@ LABEL_FORMATS = {
     "1일차_11월20일 …": "{n}일차_{m}월{d}일",
     "2026-11-20 …": "{date}",
 }
-BY_OPTS = {"촬영 날짜별": "date", "폴더 이름 그대로": "folder"}
+BY_OPTS = {"촬영 날짜별": "date", "폴더 이름 그대로": "folder", "월 › 행사별": "folder2"}
 LOOSE_OPTS = {"모든 영상에 환기용으로": "breather", "날짜가 같은 폴더로": "date"}
 AI_LEVELS = {"엄격 (확실한 것만)": 0.80, "보통": 0.65, "적극 (많이 걸러냄)": 0.50}
 EXIT_OPTS = {"영상 마지막 퇴장": "last", "영상 먼저 퇴장": "first"}
@@ -185,15 +185,15 @@ class App(ctk.CTk):
         ctk.CTkButton(r.right, text="비우기", command=self.clear_out_ask, width=64, height=32, font=T.font(13),
                       fg_color="#FDECEC", hover_color="#F9D6D6", text_color=T.RED, corner_radius=10).pack(
             side="left", padx=(6, 0))
-        r = T.row(c1, "나누는 기준", "날짜별: 1일차, 2일차 …  /  폴더 이름: 받은 하위 폴더 그대로")
+        r = T.row(c1, "나누는 기준", "월 › 행사별: 월 폴더 안의 행사 폴더마다")
         ctk.CTkSegmentedButton(r.right, values=list(BY_OPTS), variable=self.v_by, font=T.font(13, True), height=36,
                                selected_color="#FFFFFF", selected_hover_color="#FFFFFF", unselected_color="#EEF0F3",
                                unselected_hover_color="#E4E7EB", text_color=T.TEXT, fg_color="#EEF0F3",
-                               corner_radius=10, command=lambda v: self._sync()).pack()
+                               corner_radius=10, command=lambda v: self._by_changed()).pack()
         r = T.row(c1, "일차 폴더 이름 형식")
         self.cb_label = T.option(r.right, self.v_label, list(LABEL_FORMATS), width=170)
         self.cb_label.pack()
-        r = T.row(c1, "하위 폴더에 안 넣은 파일", "폴더 이름 방식일 때 · 환기용: 카테고리 상관없이 영상 중간중간 한 번씩")
+        r = T.row(c1, "하위 폴더에 안 넣은 파일", "폴더 방식일 때 · 환기용: 카테고리 상관없이 영상 중간중간 한 번씩")
         self.cb_loose = T.option(r.right, self.v_loose, list(LOOSE_OPTS), width=190)
         self.cb_loose.pack()
         self._pad(c1)
@@ -203,7 +203,7 @@ class App(ctk.CTk):
         fx_button(r.right, self.v_tin, extras=[core.RANDOM_FX], width=210).pack()
         r = T.row(c2, "전환 효과 · 사진이 바뀔 때", "연속샷 칸 안에서 다음 사진으로 넘어갈 때")
         fx_button(r.right, self.v_tch, extras=[core.RANDOM_FX], width=210).pack()
-        r = T.row(c2, "세션 자막", "세션 첫 한장샷에 '1일차' 같은 제목")
+        r = T.row(c2, "세션 자막", "첫 샷에 '1일차'·행사 이름 제목 (월 › 행사별이면 반대쪽 위에 월도)")
         T.switch(r.right, self.v_cap).pack(side="right")
         r = T.row(c2, "자막 위치 · 모양", "글꼴, 크기, 자간, 색을 바꾸고 끌어서 옮겨요")
         T.ghost(r.right, "꾸미기", self.open_caption, width=72).pack(side="right", padx=(8, 0))
@@ -327,11 +327,30 @@ class App(ctk.CTk):
         self.cb_label.configure(state=st)
         self.cb_loose.configure(state="disabled" if st == "normal" else "normal")
 
+    def _by_changed(self):
+        """월 › 행사별이면 자막을 왼쪽 위(행사)·오른쪽 위(월)로, 다른 방식으로 돌아가면 원래 자리로."""
+        st = self.cfg["caption_style"] = dict(DEFAULT_STYLE, **(self.cfg.get("caption_style") or {}))
+        if BY_OPTS.get(self.v_by.get()) == "folder2":
+            if not self.cfg.get("pos_before"):
+                self.cfg["pos_before"] = [self.v_cpos.get(), st["dx"], st["dy"]]
+                if self.v_cpos.get() != "상단 왼쪽":
+                    self.v_cpos.set("상단 왼쪽")
+                    st["dx"] = st["dy"] = 0
+        elif self.cfg.get("pos_before"):
+            pos, st["dx"], st["dy"] = self.cfg["pos_before"]
+            self.v_cpos.set(pos)
+            self.cfg["pos_before"] = None
+        self._sync()
+
     def _pick_src(self):
         d = filedialog.askdirectory(title="받은 자료 폴더 선택")
         if d:
             self.v_src.set(d)
             self.src_sub.configure(text=short_path(d))
+            if BY_OPTS.get(self.v_by.get()) != "folder2" and core.looks_monthly(d):
+                self.v_by.set("월 › 행사별")
+                self._by_changed()
+                self.status.configure(text="월 폴더 안에 행사 폴더가 있어서 '월 › 행사별'로 골라 뒀어요.", text_color=T.SUB)
             if not self.v_out.get():
                 self.v_out.set(str(Path(d).parent / f"{Path(d).name}_정리"))
                 self.out_sub.configure(text=short_path(self.v_out.get()))
@@ -412,7 +431,8 @@ class App(ctk.CTk):
                      video_quadrant=int(self.v_vq.get()), open_editor=self.v_editor.get(),
                      trans_in=self.v_tin.get(), trans_change=self.v_tch.get(),
                      caption_style=self.cfg.get("caption_style", dict(DEFAULT_STYLE)),
-                     caption_texts=dict(core.CAPTION_TEXTS), loose=self.v_loose.get())
+                     caption_texts=dict(core.CAPTION_TEXTS), loose=self.v_loose.get(),
+                     pos_before=self.cfg.get("pos_before"), ui_zoom=self.cfg.get("ui_zoom", 1.0))
         except (tk.TclError, ValueError):
             messagebox.showerror(APP_NAME, "자세한 설정에 숫자가 아닌 값이 있어요.")
             return None
@@ -540,7 +560,7 @@ class App(ctk.CTk):
                 d = f / core.DIRS["H_wide"]
                 imgs = sorted(p for p in d.iterdir() if core.is_media(p) and core.kind_of(p) == "image") if d.is_dir() else []
                 if imgs:
-                    sample, text = imgs[len(imgs) // 2], core.CAPTION_TEXTS.get(f.name) or f.name
+                    sample, text = imgs[len(imgs) // 2], core.folder_title(f.name) or f.name
                     break
         except Exception:
             pass
