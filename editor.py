@@ -3,11 +3,12 @@
 샷 안의 사진·영상을 끌어다 놓아 바꾸고, 샷마다 시작·끝 전환 효과를 고르고, 바로 재생해 보는 창.
 
 - 아래 타임라인: 샷 블록을 좌우로 끌어서 순서 바꾸기, 클릭하면 위에서 편집
+- Shift(이어서)·Ctrl(하나씩)+클릭으로 여러 샷을 고르고 [연속샷으로 합치기]
 - 위 왼쪽(샷 편집): 칸의 사진을 끌어서 다른 칸·자료함·타임라인에 놓기, 시작/끝/바뀔 때 효과, ▶ 미리보기
 - 위 오른쪽(자료함): 안 쓴 사진·영상. 칸에 놓으면 바뀌고, 타임라인에 놓으면 새 한장샷
 - 바꾼 구성은 각 폴더의 _구성.json에 저장되고 [이 구성으로 영상 만들기]가 그대로 사용
 """
-import io, subprocess, threading
+import io, subprocess, sys, threading
 import tkinter as tk
 from tkinter import messagebox
 from pathlib import Path
@@ -124,6 +125,7 @@ class EditorWindow(ctk.CTkToplevel):
         self.thumbs = Thumbs()
         self.data, self.history = {}, []
         self.cur_shot = 0
+        self.multi = set()                  # 합치려고 함께 고른 샷 번호
         self.sel = None
         self.drag = None
         self.ghost = None
@@ -194,10 +196,13 @@ class EditorWindow(ctk.CTkToplevel):
         th = ctk.CTkFrame(tlc, fg_color="transparent")
         th.pack(fill="x", padx=16, pady=(10, 0))
         ctk.CTkLabel(th, text="타임라인", font=T.font(15, True), text_color=T.TEXT).pack(side="left")
-        ctk.CTkLabel(th, text="샷을 좌우로 끌어서 순서 바꾸기 · 클릭해서 편집 · 자료를 여기에 놓으면 새 한장샷 · Delete 키로 빼기",
+        ctk.CTkLabel(th, text="끌어서 순서 바꾸기 · 클릭해서 편집 · 자료를 놓으면 새 한장샷 · Delete로 빼기 · Shift+클릭으로 여러 개 고르기",
                      font=T.font(12), text_color=T.SUB).pack(side="left", padx=12)
         T.ghost(th, "＋", lambda: self._zoom(1.25), width=34, height=28).pack(side="right")
         T.ghost(th, "－", lambda: self._zoom(0.8), width=34, height=28).pack(side="right", padx=4)
+        self.b_merge = T.secondary(th, "연속샷으로 합치기", self.merge, width=150, height=30)
+        self.b_merge.configure(font=T.font(13, True), corner_radius=10)
+        self.b_merge.pack(side="right", padx=(0, 8))
         self.tl_total = ctk.CTkLabel(th, text="", font=T.font(12, True), text_color=T.SUB)
         self.tl_total.pack(side="right", padx=10)
         self.tl = tk.Canvas(tlc, height=self.tlh + 60, bg=T.CARD, highlightthickness=0, cursor="hand2")
@@ -232,6 +237,7 @@ class EditorWindow(ctk.CTkToplevel):
                        ("<Control-KP_Add>", 0.1), ("<Control-KP_Subtract>", -0.1), ("<Control-0>", None)):
             self.bind(key, lambda e, d=d: self.set_zoom(d))
         self.bind("<space>", self._space)
+        self.bind("<Escape>", lambda e: self._clear_multi())
         self.bind("<Configure>", self._on_resize, add="+")
         self.bind("<Delete>", lambda e: self._delete_key(e))
         self.protocol("WM_DELETE_WINDOW", self.close)
@@ -333,6 +339,7 @@ class EditorWindow(ctk.CTkToplevel):
             copy.append(c)
         self.history.append((f, copy, list(d["unused"]), self.cur_shot))
         self.history = self.history[-60:]
+        self.multi = set()                  # 구성이 바뀌면 샷 번호가 달라지므로 함께 고른 것은 풀기
         d["dirty"] = True
         if self.playing:
             self.pause()
@@ -343,14 +350,14 @@ class EditorWindow(ctk.CTkToplevel):
         f, shots, unused, cs = self.history.pop()
         self.data[f].update(shots=shots, unused=unused, dirty=True)
         self.v_folder.set(f.name)
-        self.cur_shot, self.sel = cs, None
+        self.cur_shot, self.sel, self.multi = cs, None, set()
         self._draw_cats()
         self.refresh()
 
     def _switch_folder(self):
         if self.playing:
             self.stop()
-        self.cur_shot, self.sel = 0, None
+        self.cur_shot, self.sel, self.multi = 0, None, set()
         self._draw_cats()
         self.refresh()
 
@@ -653,6 +660,69 @@ class EditorWindow(ctk.CTkToplevel):
         self.cur_shot = j
         self.refresh()
 
+    # ---- 여러 샷 골라 연속샷으로 합치기
+    def _clear_multi(self):
+        if self.multi:
+            self.multi = set()
+            self.warn("")
+            self._draw_timeline()
+
+    def _merge_run(self):
+        """지금 샷과 같은 방향으로 바로 이어진 샷들 (하나로 합칠 수 있는 만큼만, 이미 꽉 찬 연속샷은 빼고)."""
+        sh, i = self.shots(), self.cur_shot
+
+        def ok(a, b):
+            if any(s["kind"] == "grid" and s["k"] >= core.SECTION_SHOTS for s in (sh[a], sh[b])):
+                return False
+            try:
+                core.merge_shots(sh[a:b + 1])
+                return True
+            except ValueError:
+                return False
+        a = b = i
+        while b + 1 < len(sh) and ok(a, b + 1):
+            b += 1
+        # 제목이 든 한장샷(시작을 알리는 샷)은 저절로 고르지 않음. 필요하면 Ctrl+클릭으로 넣기
+        while a > 0 and not (sh[a - 1]["kind"] != "grid" and (sh[a - 1].get("text") or "").strip()) and ok(a - 1, b):
+            a -= 1
+        return list(range(a, b + 1))
+
+    def merge(self):
+        """고른 샷들을 맨 앞 샷 자리에 연속샷 하나로. 하나만 골랐으면 이어진 샷들을 먼저 골라서 보여 줌."""
+        d = self.cur()[1]
+        sh = d["shots"]
+        if not sh:
+            return
+        picked = sorted(i for i in self.multi if i < len(sh))
+        if len(picked) < 2:
+            run = self._merge_run()
+            if len(run) < 2:
+                return self.warn("앞뒤에 이어진 같은 방향 샷이 없어요. Shift나 Ctrl을 누르고 합칠 샷들을 클릭해 주세요.")
+            self.multi = set(run)
+            self._draw_timeline()
+            return self.warn(f"이어진 샷 {len(run)}개(#{run[0] + 1}~#{run[-1] + 1})를 골랐어요. 맞으면 한 번 더 누르세요. "
+                             "Ctrl+클릭으로 넣고 뺄 수 있어요.", ok=True)
+        try:
+            new, left, empty = core.merge_shots([sh[i] for i in picked])
+        except ValueError as ex:
+            return self.warn(str(ex))
+        texts = {(sh[i].get("text") or "").strip() for i in picked} - {""}
+        self.snapshot()
+        at = picked[0]
+        rest = [dict(kind="single_video", item=v, time=v.time, motion="zoom_in", fx={}, text="") for v in left]
+        d["shots"] = [s for i, s in enumerate(sh) if i < at] + [new] + rest + [
+            s for i, s in enumerate(sh) if i > at and i not in picked]
+        self.cur_shot, self.sel, self.multi = at, None, set()
+        self.refresh()
+        note = [f"샷 {len(picked)}개를 '{self._title(at, new)}' 샷 하나로 합쳤어요."]
+        if empty:
+            note.append(f"사진이 모자라 검게 나오는 칸이 {empty}개 있어요. 자료함에서 끌어다 채워 주세요.")
+        if left:
+            note.append(f"칸에 못 들어간 영상 {len(left)}개는 바로 뒤에 한장샷으로 뒀어요.")
+        if len(texts) > 1:
+            note.append("글자는 첫 번째 것만 남겼어요.")
+        self.warn(" ".join(note), ok=True)
+
     def remove_shot(self, i):
         d = self.cur()[1]
         if not (0 <= i < len(d["shots"])):
@@ -893,6 +963,11 @@ class EditorWindow(ctk.CTkToplevel):
         size = self.sz(H_CELL if s["orient"] == "H" else V_CELL)
         if s["orient"] == "H" and s["k"] >= 3:
             size = self.sz((128, 72))
+        if s["k"] > 3:                      # 화면이 많은 연속샷은 창 폭에 다 들어오게 칸을 줄임
+            cols = 2 if s["orient"] == "H" else 3
+            room = max(400 * self.k, self.insp.winfo_width() - 40 * self.k)
+            w = min(size[0], int((room / s["k"] - 14) / cols) - 2 * (max(3, int(3 * self.k)) + 1))
+            size = (max(24, w), max(16, int(size[1] * w / size[0])))
         for j in range(s["k"]):
             fr = tk.Frame(box, bg=T.CARD)
             fr.pack(side="left", padx=(0, 14), anchor="n")
@@ -935,6 +1010,10 @@ class EditorWindow(ctk.CTkToplevel):
         c.delete("all")
         self.tl_photos = []
         sh = self.shots()
+        n = len(self.multi)
+        self.b_merge.configure(text=f"{n}개를 연속샷으로 합치기" if n > 1 else "연속샷으로 합치기",
+                               fg_color=SEL if n > 1 else T.BLUE_SOFT, hover_color="#E67C00" if n > 1 else "#D6E6FF",
+                               text_color="#FFFFFF" if n > 1 else T.BLUE)
         lay = self._layout()
         total = sum(core.shot_frames(s) for s in sh) / core.FPS
         self.tl_total.configure(text=f"전체 {int(total // 60)}분 {total % 60:04.1f}초 · 샷 {len(sh)}개")
@@ -960,8 +1039,9 @@ class EditorWindow(ctk.CTkToplevel):
         for i, ((x0, x1), s) in enumerate(zip(lay, sh)):
             tag = f"shot{i}"
             col = COLORS["breather"] if s.get("breather") else COLORS.get(s["kind"], "#EEE")
-            sel = i == self.cur_shot
-            c.create_rectangle(x0, y0, x1, y1, fill=col, outline=T.BLUE if sel else "#C9D3DF", width=3 if sel else 1,
+            sel, many = i == self.cur_shot, i in self.multi
+            c.create_rectangle(x0, y0, x1, y1, fill=col, outline=SEL if many else T.BLUE if sel else "#C9D3DF",
+                               width=4 if many else 3 if sel else 1,
                                tags=(tag, "block"))
             tw = int(min(x1 - x0 - 8, (self.tlh - 26) * 16 / 9))
             if tw > 16:
@@ -1018,6 +1098,14 @@ class EditorWindow(ctk.CTkToplevel):
                 self.tl_drag = dict(cap=True, src=src, x=x, last=x, moved=False)
                 return
         i = self._tl_index(x)
+        shift, ctrl = e.state & 0x0001, e.state & (0x0004 | (0x0008 if sys.platform == "darwin" else 0))
+        if i is not None and (shift or ctrl):      # 여러 샷 고르기: Shift=이어서, Ctrl(맥은 Cmd)=하나씩
+            self.tl_drag = None
+            if shift:
+                self.multi = set(range(min(i, self.cur_shot), max(i, self.cur_shot) + 1))
+            else:
+                self.multi = (self.multi or {self.cur_shot}) ^ {i}
+            return self._draw_timeline()
         self.tl_drag = dict(i=i, x=x, moved=False) if i is not None else None
 
     def _tl_motion(self, e):
@@ -1055,6 +1143,7 @@ class EditorWindow(ctk.CTkToplevel):
                 return self.refresh()
             return self._draw_timeline()
         if not d["moved"]:
+            self._clear_multi()
             if d["i"] != self.cur_shot:
                 self.cur_shot, self.sel = d["i"], None
                 if self.playing:          # 재생 중에 다른 샷을 누르면 그 샷 미리보기로 바로 넘어감
