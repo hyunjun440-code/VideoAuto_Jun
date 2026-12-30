@@ -9,8 +9,8 @@ import church_auto_edit as core
 import theme as T
 
 POSITIONS = ["상단 왼쪽", "상단 중앙", "상단 오른쪽", "하단 왼쪽", "하단 중앙", "하단 오른쪽"]
-DEFAULT_STYLE = dict(font="", size=58, spacing=0, dx=0, dy=0, color="#ffffff", shadow=False)
-PW, PH = 720, 405           # 미리보기 크기 (1080p의 0.375배)
+DEFAULT_STYLE = dict(font="", size=58, spacing=0, dx=0, dy=0, color="#ffffff", shadow=False, sec=3.0)
+PW, PH = 640, 360           # 미리보기 크기 (1080p의 1/3배)
 SCALE = PW / core.W
 
 
@@ -76,6 +76,16 @@ class CaptionDialog(ctk.CTkToplevel):
         self.sw = ctk.CTkFrame(r.right, width=30, height=30, corner_radius=8, fg_color=self.v_color.get(),
                                border_width=1, border_color="#CCD1D6")
         self.sw.pack(side="right")
+        r = T.row(box, "자막 길이", "모든 카테고리에 똑같이 · 하나만 바꾸려면 구성 편집에서")
+        self.v_sec = tk.DoubleVar(value=float(self.st["sec"]))
+        self.sec_lbl = ctk.CTkLabel(r.right, text=f"{self.v_sec.get():.1f}초", font=T.font(13, True), text_color=T.BLUE, width=44)
+        self.sec_lbl.pack(side="right", padx=(8, 0))
+        ctk.CTkSlider(r.right, from_=1, to=10, number_of_steps=90, variable=self.v_sec, width=280, progress_color=T.BLUE,
+                      button_color=T.BLUE, button_hover_color=T.BLUE_H, fg_color="#E3E7EB",
+                      command=lambda v: self.sec_lbl.configure(text=f"{float(v):.1f}초")).pack(side="right")
+        for w in box.winfo_children():          # 줄이 많아서 간격을 좁힘 (작은 화면에서도 [확인]이 보이게)
+            if hasattr(w, "right"):
+                w.pack_configure(pady=4)
         ctk.CTkFrame(box, height=6, fg_color="transparent").pack()
 
         bf = ctk.CTkFrame(self, fg_color="transparent")
@@ -119,11 +129,11 @@ class CaptionDialog(ctk.CTkToplevel):
             except (tk.TclError, ValueError):
                 return d
         return dict(font=f, size=num(self.v_size, 58), spacing=num(self.v_sp, 0), dx=num(self.v_dx, 0),
-                    dy=num(self.v_dy, 0), color=self.v_color.get(), shadow=self.v_shadow.get())
+                    dy=num(self.v_dy, 0), color=self.v_color.get(), shadow=self.v_shadow.get(), sec=round(self.v_sec.get(), 1))
 
     def _redraw(self):
         names = ("CAPTION_FONT", "CAPTION_SIZE", "CAPTION_SPACING", "CAPTION_DX", "CAPTION_DY", "CAPTION_COLOR",
-                 "CAPTION_SHADOW", "CAPTION_POS", "LETTERBOX", "CAPTION_TEXTS")
+                 "CAPTION_SHADOW", "CAPTION_SEC", "CAPTION_POS", "LETTERBOX", "CAPTION_TEXTS")
         saved = {n: getattr(core, n) for n in names}
         core.apply_settings(caption_style=dict(self.style(), texts=core.CAPTION_TEXTS), caption_pos=self.v_pos.get(),
                             letterbox=2.35 if self.letterbox else 0)
@@ -168,6 +178,8 @@ class CaptionDialog(ctk.CTkToplevel):
         self.v_color.set("#ffffff")
         self.sw.configure(fg_color="#ffffff")
         self.v_shadow.set(False)
+        self.v_sec.set(DEFAULT_STYLE["sec"])
+        self.sec_lbl.configure(text=f"{DEFAULT_STYLE['sec']:.1f}초")
         self._redraw()
 
     def _ok(self):

@@ -4,11 +4,12 @@
 
 - 아래 타임라인: 샷 블록을 좌우로 끌어서 순서 바꾸기, 클릭하면 위에서 편집
 - Shift(이어서)·Ctrl(하나씩)+클릭으로 여러 샷을 고르고 [연속샷으로 합치기]
+- 샷 블록 오른쪽 끝을 끌면 샷 길이, 아래 노란 줄 끝을 끌면 자막 길이가 바뀜 (숫자로도 바꿀 수 있음)
 - 위 왼쪽(샷 편집): 칸의 사진을 끌어서 다른 칸·자료함·타임라인에 놓기, 시작/끝/바뀔 때 효과, ▶ 미리보기
 - 위 오른쪽(자료함): 안 쓴 사진·영상. 칸에 놓으면 바뀌고, 타임라인에 놓으면 새 한장샷
 - 바꾼 구성은 각 폴더의 _구성.json에 저장되고 [이 구성으로 영상 만들기]가 그대로 사용
 """
-import io, subprocess, sys, threading
+import io, subprocess, sys, threading, time
 import tkinter as tk
 from tkinter import messagebox
 from pathlib import Path
@@ -141,6 +142,7 @@ class EditorWindow(ctk.CTkToplevel):
         self.hover = None                   # 끌고 있을 때 가리키는 칸
         self.spring = None                  # 타임라인 샷 위에 머무르면 그 샷 열기
         self._scale_job = None
+        self.pending = None                 # 길이 칸에 입력하고 아직 적용하지 않은 값
 
         # ---- 위 막대
         top = ctk.CTkFrame(self, fg_color="transparent")
@@ -196,7 +198,7 @@ class EditorWindow(ctk.CTkToplevel):
         th = ctk.CTkFrame(tlc, fg_color="transparent")
         th.pack(fill="x", padx=16, pady=(10, 0))
         ctk.CTkLabel(th, text="타임라인", font=T.font(15, True), text_color=T.TEXT).pack(side="left")
-        ctk.CTkLabel(th, text="끌어서 순서 바꾸기 · 클릭해서 편집 · 자료를 놓으면 새 한장샷 · Delete로 빼기 · Shift+클릭으로 여러 개 고르기",
+        ctk.CTkLabel(th, text="끌어서 순서 바꾸기 · 오른쪽 끝을 끌면 샷 길이 · 노란 줄 끝을 끌면 자막 길이 · Delete로 빼기 · Shift+클릭으로 여러 개",
                      font=T.font(12), text_color=T.SUB).pack(side="left", padx=12)
         T.ghost(th, "＋", lambda: self._zoom(1.25), width=34, height=28).pack(side="right")
         T.ghost(th, "－", lambda: self._zoom(0.8), width=34, height=28).pack(side="right", padx=4)
@@ -214,6 +216,7 @@ class EditorWindow(ctk.CTkToplevel):
         self.tl.bind("<ButtonPress-1>", self._tl_press)
         self.tl.bind("<B1-Motion>", self._tl_motion)
         self.tl.bind("<ButtonRelease-1>", self._tl_release)
+        self.tl.bind("<Motion>", self._tl_cursor)
         self.tl.bind("<Shift-MouseWheel>", lambda e: self.tl.xview_scroll(-1 if e.delta > 0 else 1, "units"))
 
         # ---- 가운데: 샷 편집 + 자료함
@@ -232,6 +235,7 @@ class EditorWindow(ctk.CTkToplevel):
         self.insp = T.card(mid)
         self.insp.pack(side="left", fill="both", expand=True)
 
+        self.bind("<ButtonPress-1>", self._click_away, add="+")
         self.bind("<Control-z>", lambda e: self.undo())
         for key, d in (("<Control-plus>", 0.1), ("<Control-equal>", 0.1), ("<Control-minus>", -0.1),
                        ("<Control-KP_Add>", 0.1), ("<Control-KP_Subtract>", -0.1), ("<Control-0>", None)):
@@ -307,8 +311,9 @@ class EditorWindow(ctk.CTkToplevel):
     # ================= 데이터 =================
     def cur(self):
         f = next((f for f in self.folders if f.name == self.v_folder.get()), None)
-        if f is None:
-            return None, None
+        return (None, None) if f is None else (f, self.load(f))
+
+    def load(self, f):
         if f not in self.data:
             loaded = core.load_plan(f)
             shots, unused = (core.cmd_plan(f) if loaded is None else loaded[:2])
@@ -324,12 +329,13 @@ class EditorWindow(ctk.CTkToplevel):
                     s["text"] = title if (s.get("caption") if explicit else n == 0) else ""
                 s.pop("caption", None)
             self.data[f] = dict(shots=shots, unused=list(unused), dirty=False)
-        return f, self.data[f]
+        return self.data[f]
 
     def shots(self):
         return self.cur()[1]["shots"]
 
     def snapshot(self):
+        self._flush()
         f, d = self.cur()
         copy = []
         for s in d["shots"]:
@@ -345,8 +351,16 @@ class EditorWindow(ctk.CTkToplevel):
             self.pause()
 
     def undo(self):
+        self._flush()
         if not self.history:
             return
+        if isinstance(self.history[-1], dict):      # '모든 자막에 적용' 되돌리기
+            h = self.history.pop()
+            self._set_caption_default(h["sec"])
+            for f, secs in h["secs"].items():
+                for s, x in zip(self.data[f]["shots"], secs):
+                    s["text_sec"] = x
+            return self.refresh()
         f, shots, unused, cs = self.history.pop()
         self.data[f].update(shots=shots, unused=unused, dirty=True)
         self.v_folder.set(f.name)
@@ -581,7 +595,7 @@ class EditorWindow(ctk.CTkToplevel):
                 return "세로 영상은 세로 연속샷의 가운데 칸이나 한장샷에만 들어가요."
             if s["orient"] == "V" and is_h_video(it):
                 return "가로 영상은 가로 연속샷이나 한장샷에만 들어가요."
-            need = core.video_need(s["k"], s["n"])
+            need = core.shot_video_need(s)
             if it.frames < need:
                 return f"영상이 너무 짧아요 (이 연속샷엔 {need / core.FPS:.1f}초 이상 필요)."
         return None
@@ -773,9 +787,131 @@ class EditorWindow(ctk.CTkToplevel):
         self.snapshot()
         sh[i]["text"], sh[j]["text"] = sh[j].get("text") or "", sh[i].get("text") or ""
         sh[i]["text2"], sh[j]["text2"] = sh[j].get("text2"), sh[i].get("text2")     # 월 글자도 같이
+        sh[i]["text_sec"], sh[j]["text_sec"] = sh[j].get("text_sec"), sh[i].get("text_sec")
         self.cur_shot, self.sel = j, None
         self.warn(f"글자를 #{j + 1} 샷으로 옮겼어요.", ok=True)
         self.refresh()
+
+    # ================= 길이 =================
+    def _flush(self):
+        """길이 칸에 입력만 해 두고 다른 곳을 눌렀을 때 그 값을 적용."""
+        fn, self.pending = self.pending, None
+        if fn:
+            fn()
+
+    def _click_away(self, e):
+        if self.pending and "entry" not in str(e.widget).lower():
+            self._flush()
+
+    def set_len(self, i, what, sec):
+        """i번째 샷의 길이(초) 바꾸기. what: ("shot",) | ("screen", 화면) | ("photo", 칸, 화면) | ("text",)"""
+        sh = self.shots()
+        if not (0 <= i < len(sh)):
+            return
+        s = sh[i]
+        if abs(self.get_len(s, what) - sec) < 0.05:
+            return
+        self.snapshot()
+        why = None
+        if what[0] == "shot":
+            why = core.set_shot_len(s, sec)
+        elif what[0] == "screen":
+            why = core.set_screen_len(s, what[1], sec)
+        elif what[0] == "photo":
+            why = core.set_photo_len(s, what[1], what[2], sec)
+        else:
+            low = core.min_frames() / core.TIMEBASE
+            if sec < low:
+                why = f"자막은 가장 짧게 {low:.1f}초예요."
+            sec = round(max(low, min(core.MAX_SEC, sec)), 2)
+            s["text_sec"] = None if abs(sec - core.CAPTION_SEC) < 0.05 else sec
+        self.msg.configure(text="")
+        self.refresh()
+        if why:
+            self.warn(why)
+
+    def get_len(self, s, what):
+        if what[0] == "shot":
+            n = core.shot_frames(s)
+        elif what[0] == "screen":
+            n = core.screen_frames(s)[what[1]]
+        elif what[0] == "photo":
+            n = core.photo_frames(s, what[1], what[2])
+        else:
+            n = core.caption_frames(s)
+        return n / core.TIMEBASE
+
+    def _set_caption_default(self, sec):
+        core.CAPTION_SEC = sec
+        try:
+            self.master.cfg.setdefault("caption_style", {})["sec"] = sec
+            self.master.save_cfg()
+        except Exception:
+            pass
+
+    def caption_all(self, sec):
+        """모든 카테고리의 자막을 이 길이로 (따로 정했던 자막도)."""
+        self._flush()
+        for f in self.folders:
+            self.load(f)
+        self.history.append(dict(sec=core.CAPTION_SEC, secs={
+            f: [s.get("text_sec") for s in d["shots"]] for f, d in self.data.items()}))
+        if self.playing:
+            self.pause()
+        self._set_caption_default(round(sec, 2))
+        for d in self.data.values():
+            for s in d["shots"]:
+                if s.get("text_sec"):
+                    s["text_sec"] = None
+                    d["dirty"] = True
+        self.refresh()
+        self.warn(f"모든 카테고리의 자막을 {sec:.1f}초로 맞췄어요.", ok=True)
+
+    def _stepper(self, parent, i, what, small=False, bg="#F1F3F5"):
+        """길이 조절 칸: － [3.0] ＋ 초. 숫자를 직접 쓰고 Enter를 누르거나 다른 곳을 눌러도 적용됨."""
+        s = self.shots()[i]
+        cur = self.get_len(s, what)
+        fr = ctk.CTkFrame(parent, fg_color=bg, corner_radius=8)
+        h = 22 if small else 28
+        v = tk.StringVar(value=f"{cur:.1f}")
+
+        def value():
+            try:
+                return float(v.get().replace("초", "").replace(",", ".").strip())
+            except ValueError:
+                return None
+
+        def commit(add=0.0):
+            self.pending = None
+            x = value()
+            sh = self.shots()
+            if not (i < len(sh) and sh[i] is s):       # 그새 다른 샷이 된 경우
+                return
+            if x is None or not (0 < x < 100000):
+                v.set(f"{self.get_len(s, what):.1f}")
+                return
+            if v.get() != f"{cur:.1f}" or add:
+                self.set_len(i, what, max(0.1, x + add))
+
+        def step(d):
+            commit(d)
+            return "break"
+        ent = ctk.CTkEntry(fr, textvariable=v, width=36 if small else 48, height=h, justify="center", border_width=0,
+                           corner_radius=6, fg_color=T.CARD, font=T.font(11 if small else 13, True), text_color=T.BLUE)
+        btn = [ctk.CTkButton(fr, text=t, width=20 if small else 28, height=h, corner_radius=6, fg_color="transparent",
+                             hover_color="#E0E4E8", text_color=T.TEXT, font=T.font(12 if small else 14, True),
+                             command=lambda d=d: step(d)) for t, d in (("－", -0.5), ("＋", 0.5))]
+        btn[0].pack(side="left", padx=(2, 0), pady=2)
+        ent.pack(side="left", pady=2)
+        ctk.CTkLabel(fr, text="초", font=T.font(11 if small else 12), text_color=T.SUB, width=14, height=h).pack(side="left", padx=1)
+        btn[1].pack(side="left", padx=(0, 2), pady=2)
+        ent.bind("<Return>", lambda e: step(0.0))
+        ent.bind("<Up>", lambda e: step(0.5))
+        ent.bind("<Down>", lambda e: step(-0.5))
+        ent.bind("<FocusOut>", lambda e: self._flush())
+        v.trace_add("write", lambda *_: setattr(self, "pending", commit))
+        fr.var, fr.entry, fr.btn = v, ent, btn
+        return fr
 
     def set_motion(self, val):
         s = self.shots()[self.cur_shot]
@@ -835,8 +971,9 @@ class EditorWindow(ctk.CTkToplevel):
         hd = ctk.CTkFrame(self.insp, fg_color="transparent")
         hd.pack(fill="x", padx=18, pady=(14, 4))
         ctk.CTkLabel(hd, text=f"#{i + 1}  {self._title(i, s)}", font=T.font(18, True), text_color=T.TEXT).pack(side="left")
-        ctk.CTkLabel(hd, text=f"{core.shot_frames(s) / core.FPS:.1f}초", font=T.font(13, True), text_color=T.BLUE,
-                     fg_color=T.BLUE_SOFT, corner_radius=8, width=56, height=24).pack(side="left", padx=10)
+        ctk.CTkLabel(hd, text="샷 길이", font=T.font(12), text_color=T.SUB).pack(side="left", padx=(14, 6))
+        self.len_shot = self._stepper(hd, i, ("shot",), bg=T.BLUE_SOFT)
+        self.len_shot.pack(side="left")
         ctk.CTkButton(hd, text="샷 빼기", command=lambda: self.remove_shot(i), font=T.font(13), width=80, height=32,
                       corner_radius=10, fg_color="#FDECEC", hover_color="#F9D7D7", text_color=T.RED).pack(side="right")
         T.ghost(hd, "뒤로 ▶", lambda: self.move_shot(i, i + 1), width=76).pack(side="right", padx=6)
@@ -928,6 +1065,19 @@ class EditorWindow(ctk.CTkToplevel):
             self._txt_job = self.after(500, commit)
             self.set_text(i, v_txt.get(), record=first)   # 한 번 고치는 동안은 되돌리기 1번으로
         T.switch(r, v_on, command=toggle).pack(side="right")
+        self.len_text = None
+        if has or self.corner(i):                  # 자막 길이 (제목과 월 글자에 같이 적용)
+            self.len_text = self._stepper(r, i, ("text",), bg="#FFF3BF")
+            self.len_text.pack(side="right", padx=(6, 10))
+            ctk.CTkLabel(r, text="자막 길이", font=T.font(12), text_color=T.SUB).pack(side="right")
+            if s.get("text_sec"):                  # 이 자막만 다르게 정했으면: 전체에 똑같이 적용하기
+                sec = core.caption_frames(s) / core.TIMEBASE
+                a = ctk.CTkFrame(fx, fg_color="transparent")
+                a.pack(fill="x", padx=16)
+                b = T.ghost(a, f"모든 카테고리 자막을 {sec:.1f}초로", lambda: self.caption_all(sec), height=26)
+                b.pack(side="right")
+                ctk.CTkLabel(a, text=f"이 자막만 {sec:.1f}초예요 (다른 자막은 {core.CAPTION_SEC:.1f}초)", font=T.font(11),
+                             text_color=T.SUB).pack(side="left")
         tr.pack(fill="x", padx=16, pady=(6, 2))
         monthly = bool(core.split_cat(f.name)[0])
         if monthly:                                # 월 › 행사 구조: 제목 반대쪽 위에 나올 월 글자
@@ -952,8 +1102,25 @@ class EditorWindow(ctk.CTkToplevel):
         # 칸들
         cf = ctk.CTkFrame(self.insp, fg_color="transparent")
         cf.pack(fill="both", expand=True, padx=18, pady=(4, 12))
-        ctk.CTkLabel(cf, text="사진·영상 — 끌어서 다른 칸·자료함·타임라인에 놓기 (클릭 → 클릭도 돼요)", font=T.font(12),
-                     text_color=T.SUB, anchor="w").pack(fill="x", pady=(0, 4))
+        lr = ctk.CTkFrame(cf, fg_color="transparent")
+        lr.pack(fill="x", pady=(0, 4))
+        self.len_photo = None
+        picked = self.sel if self.sel and s["kind"] == "grid" and self.sel[0] in ("cell", "video") and \
+            self.sel[1] == i and self.get(self.sel) is not None else None
+        if picked:                          # 연속샷에서 고른 사진·영상 하나의 길이
+            cell = picked[0] == "cell"
+            alone = cell and len(core.slot_runs(s["cells"][picked[2]], s["k"])) < 2
+            ctk.CTkLabel(lr, text="고른 사진 길이" if cell else "고른 영상 길이", font=T.font(13, True), text_color=SEL).pack(side="left")
+            self.len_photo = self._stepper(lr, i, ("photo", picked[2], picked[3]) if cell else ("shot",))
+            self.len_photo.pack(side="left", padx=8)
+            ctk.CTkLabel(lr, text="영상은 연속샷 내내 나와서 샷 길이와 같이 바뀌어요" if not cell else
+                         "칸에 한 장뿐이라 샷 길이가 같이 바뀌어요" if alone else
+                         "샷 길이는 그대로, 같은 칸의 옆 사진이 그만큼 짧아지거나 길어져요",
+                         font=T.font(12), text_color=T.SUB).pack(side="left")
+        else:
+            ctk.CTkLabel(lr, text="사진·영상: 끌어서 다른 칸·자료함·타임라인에 놓기 (클릭 → 클릭도 돼요)" +
+                         (" · 클릭하면 그 사진 길이만 조절" if s["kind"] == "grid" else ""), font=T.font(12),
+                         text_color=T.SUB, anchor="w").pack(side="left")
         box = tk.Frame(cf, bg=T.CARD)
         box.pack(fill="x", anchor="w")
         if s["kind"] != "grid":
@@ -971,7 +1138,12 @@ class EditorWindow(ctk.CTkToplevel):
         for j in range(s["k"]):
             fr = tk.Frame(box, bg=T.CARD)
             fr.pack(side="left", padx=(0, 14), anchor="n")
-            tk.Label(fr, text=f"{j + 1}번째 화면", bg=T.CARD, fg=T.HINT, font=(T.FAMILY, self.fs(10))).pack(anchor="w")
+            top = tk.Frame(fr, bg=T.CARD)
+            top.pack(fill="x")
+            tk.Label(top, text=f"{j + 1}번째" if s["k"] < 5 else f"{j + 1}", bg=T.CARD, fg=T.HINT,
+                     font=(T.FAMILY, self.fs(10))).pack(side="left")
+            if s["k"] > 1:                   # 화면이 하나면 위의 '샷 길이'로 조절
+                self._stepper(top, i, ("screen", j), small=True).pack(side="right")
             g = tk.Frame(fr, bg=T.CARD)
             g.pack()
             for sid, _ in core.slot_rects(s["orient"]):
@@ -1036,6 +1208,7 @@ class EditorWindow(ctk.CTkToplevel):
                 k += 1
             tt += d
         y0, y1 = 26, 26 + self.tlh
+        spans = self._cap_spans()
         for i, ((x0, x1), s) in enumerate(zip(lay, sh)):
             tag = f"shot{i}"
             col = COLORS["breather"] if s.get("breather") else COLORS.get(s["kind"], "#EEE")
@@ -1067,8 +1240,48 @@ class EditorWindow(ctk.CTkToplevel):
             names = [f"시작 {fx['in']}" if fx.get("in") else "", f"끝 {fx['out']}" if fx.get("out") else ""]
             note = " · ".join(n for n in names if n)
             if note and x1 - x0 > 90:
-                c.create_text(x0 + 4, y1 + 12, text=note, anchor="w", fill=T.BLUE, font=(T.FAMILY, self.fs(8)))
+                c.create_text(x0 + 4, y1 + 21, text=note, anchor="w", fill=T.BLUE, font=(T.FAMILY, self.fs(8)))
+        for i, (a, b) in spans.items():             # 자막이 떠 있는 시간 (노란 줄, 오른쪽 끝을 끌면 길이 조절)
+            xa, xb = self._x_at(a), self._x_at(b)
+            c.create_rectangle(xa, y1 + 4, xb, y1 + 11, fill="#FFD43B", outline="#E0A800")
+            c.create_rectangle(xb - 5, y1 + 2, xb, y1 + 13, fill="#E0A800", outline="")
         c.configure(scrollregion=(0, 0, end, self.tlh + 60))
+
+    def _cap_spans(self):
+        """자막이 나오는 시간 {샷 번호: (시작, 끝) 프레임}."""
+        sh = [dict(s) for s in self.shots()]
+        out = {}
+        for cl in core.timeline(sh, month=self.month(self.cur()[0]))[0] if sh else []:
+            if cl["track"] in (6, 7):
+                out[cl["shot"] - 1] = (cl["start"], cl["end"])
+        return out
+
+    def _x_at(self, t):
+        """프레임 → 타임라인 x 좌표."""
+        x = 10
+        for (x0, x1), s in zip(self._layout(), self.shots()):
+            n = core.shot_frames(s)
+            if t <= n:
+                return x0 + (x1 - x0) * t / n
+            t, x = t - n, x1
+        return x
+
+    def _tl_grip(self, x, y):
+        """길이 조절 손잡이: ("shot", i) 블록 오른쪽 끝 / ("text", i) 노란 줄 끝 / None."""
+        y1, near = 26 + self.tlh, 7 * self.k
+        if y1 < y <= y1 + 16:
+            for i, (_, b) in self._cap_spans().items():
+                if abs(x - self._x_at(b)) <= near:
+                    return ("text", i)
+        elif 26 <= y <= y1:
+            for i, (x0, x1) in enumerate(self._layout()):
+                if x1 - min(near, (x1 - x0) / 4) <= x <= x1 + 3:
+                    return ("shot", i)
+        return None
+
+    def _tl_cursor(self, e):
+        g = self._tl_grip(self.tl.canvasx(e.x), self.tl.canvasy(e.y))
+        self.tl.configure(cursor="sb_h_double_arrow" if g else "hand2")
 
     def _zoom(self, f):
         self.pps = max(8, min(120, self.pps * f))
@@ -1090,6 +1303,11 @@ class EditorWindow(ctk.CTkToplevel):
 
     def _tl_press(self, e):
         x, y = self.tl.canvasx(e.x), self.tl.canvasy(e.y)
+        g = None if e.state & 0x0005 else self._tl_grip(x, y)
+        if g:                               # 끝을 끌어서 길이 조절
+            i = g[1]
+            self.tl_drag = dict(grip=g, x=x, moved=False, sec=self.get_len(self.shots()[i], (g[0],)))
+            return
         hit = self.tl.find_overlapping(x - 1, y - 1, x + 1, y + 1)
         for h in hit:                       # 글자 표시를 끌어 다른 샷으로
             tags = self.tl.gettags(h)
@@ -1116,6 +1334,17 @@ class EditorWindow(ctk.CTkToplevel):
         if abs(x - d["x"]) <= 6 and not d["moved"]:
             return
         d["moved"] = True
+        if d.get("grip"):
+            kind, i = d["grip"]
+            d["new"] = max(core.min_frames() / core.TIMEBASE, d["sec"] + (x - d["x"]) / self.pps)
+            x0 = self._layout()[i][0]
+            y0, y1 = (26, 26 + self.tlh) if kind == "shot" else (28 + self.tlh, 39 + self.tlh)
+            self.tl.delete("hover")
+            self.tl.create_rectangle(x0, y0, max(x0 + 4, x), y1, outline=SEL, width=3, tags="hover")
+            self.tl.create_rectangle(x - 26 * self.k, 0, x + 26 * self.k, 18 * self.k, fill=SEL, outline="", tags="hover")
+            self.tl.create_text(x, 9 * self.k, text=f"{d['new']:.1f}초", fill="#FFFFFF",
+                                font=(T.FAMILY, self.fs(10), "bold"), tags="hover")
+            return
         if d.get("cap"):
             self.tl.move(f"cap{d['src']}", x - d["last"], 0)
             d["last"] = x
@@ -1134,6 +1363,15 @@ class EditorWindow(ctk.CTkToplevel):
         if not d:
             return
         x = self.tl.canvasx(e.x)
+        if d.get("grip"):
+            kind, i = d["grip"]
+            if i != self.cur_shot:
+                self.cur_shot, self.sel = i, None
+                self._clear_multi()
+                self.refresh()
+            if d.get("new"):
+                self.set_len(i, (kind,), round(d["new"], 1))
+            return
         if d.get("cap"):
             j = self._tl_index(x)
             if d["moved"] and j is not None:
@@ -1407,8 +1645,10 @@ class EditorWindow(ctk.CTkToplevel):
                     tuple((k, tuple(str(x.path) if x else "" for x in v)) for k, v in sorted(s["cells"].items())))
         else:
             body = (str(s["item"].path), s.get("motion"))
-        cap = (s.get("text") or "").strip() or None
-        return (str(f), s["kind"], body, tuple(sorted((s.get("fx") or {}).items(), key=str)), self.pvw, cap, self.corner(i))
+        clips, total = core.shot_clips(self.shots(), i, self.month(f))
+        caps = tuple((c["track"], c["caption"], c["start"], c["end"], c.get("edge")) for c in clips if c["track"] in (6, 7))
+        cuts = tuple((c["track"], c["start"], c["end"]) for c in clips)
+        return (str(f), s["kind"], body, tuple(sorted((s.get("fx") or {}).items(), key=str)), self.pvw, total, caps, cuts)
 
     def _render(self, i, then=None):
         """i번째 샷 미리보기 프레임을 뒤에서 만들어 두기."""
@@ -1425,16 +1665,18 @@ class EditorWindow(ctk.CTkToplevel):
                 self.after(150, lambda: self._render(i, then))
             return
         self.rendering.add(key)
-        shot = dict(sh[i], text2=key[-1])
-        cap = key[-2]
+        clips, total = core.shot_clips(sh, i, self.month(self.cur()[0]))
 
         def work():
             frames, err = None, None
             try:
-                clips, total, _ = core.timeline([shot], caption=cap)
                 core.prepare_preview(clips, scale=self.pvw / core.W * 1.4)
                 pv = core.Previewer(clips, self.pvw)
-                frames = [pv.frame(t) for t in range(total)]
+                frames = []
+                for t in range(total):            # 긴 샷도 메모리를 많이 쓰지 않게 압축해서 보관
+                    buf = io.BytesIO()
+                    Image.fromarray(pv.frame(t)).save(buf, "JPEG", quality=88)
+                    frames.append(buf.getvalue())
                 pv.close()
             except Exception as ex:
                 err = ex
@@ -1479,14 +1721,15 @@ class EditorWindow(ctk.CTkToplevel):
                 pass
             return self._render(i, lambda: self._play_shot(i, token))
         self._render(i + 1)               # 다음 샷은 미리 만들어 둠 (끊김 없이 이어지게)
-        self._animate(frames, 0, token, i)
+        self._animate(frames, time.monotonic(), token, i)
 
-    def _animate(self, frames, n, token, i):
+    def _animate(self, frames, t0, token, i):
         if token != self.play_token or not self.winfo_exists():
             return
+        n = int((time.monotonic() - t0) * core.FPS)      # 실제 시간에 맞춰 재생 (느린 컴퓨터에선 프레임을 건너뜀)
         if n >= len(frames):
             return self._play_shot(i + 1, token)
-        self._pv_frame = ImageTk.PhotoImage(Image.fromarray(frames[n]))
+        self._pv_frame = ImageTk.PhotoImage(Image.open(io.BytesIO(frames[n])))
         self.pv.delete("all")
         self.pv.create_image(0, 0, image=self._pv_frame, anchor="nw")
         lay = self._layout()
@@ -1496,12 +1739,12 @@ class EditorWindow(ctk.CTkToplevel):
             self.tl.delete("playhead")
             self.tl.create_line(x, 14, x, 26 + self.tlh + 6, fill="#E5484D", width=2, tags="playhead")
             self.tl.create_polygon(x - 6, 12, x + 6, 12, x, 20, fill="#E5484D", outline="", tags="playhead")
-        if n % 3 == 0:
-            self._update_transport(n, len(frames))
-        self.after(int(1000 / core.FPS), lambda: self._animate(frames, n + 1, token, i))
+        self._update_transport(n, len(frames))
+        self.after(max(5, int(1000 / core.FPS) - 12), lambda: self._animate(frames, t0, token, i))
 
     # ================= 저장·만들기 =================
     def save_all(self, quiet=False):
+        self._flush()
         for f, d in self.data.items():
             shots = []
             for s in d["shots"]:
@@ -1530,6 +1773,7 @@ class EditorWindow(ctk.CTkToplevel):
         self.destroy()
 
     def close(self):
+        self._flush()
         if any(d["dirty"] for d in self.data.values()):
             ans = messagebox.askyesnocancel("구성 편집", "바꾼 내용을 저장할까요?", parent=self)
             if ans is None:

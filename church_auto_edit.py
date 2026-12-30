@@ -61,6 +61,7 @@ CAPTION_DX = 0              # 위치 미세 조정: 가로(px, +면 오른쪽)
 CAPTION_DY = 0              # 위치 미세 조정: 세로(px, +면 아래)
 CAPTION_COLOR = "#ffffff"   # 자막 색
 CAPTION_SHADOW = False      # 자막 그림자
+CAPTION_SEC = 3.0             # 자막 길이(초). 한장샷·연속샷 상관없이 모든 자막에 똑같이 (샷마다 text_sec로 따로 정할 수 있음)
 CAPTION_TEXTS = {}          # 폴더별 자막 글자 바꾸기 {"1일차": "첫째 날 · 여는 예배"} (없으면 폴더 이름)
 # 전환 효과 (TRANSITIONS 표의 이름). 등장·퇴장 = 칸/한장샷이 나타나고 사라질 때, 교체 = 연속샷 칸 안에서 사진이 바뀔 때
 # '폴더 이름 그대로' 방식에서 하위 폴더에 안 들어 있는(받은 자료 폴더 바로 아래) 파일 처리
@@ -169,11 +170,11 @@ def apply_settings(fade=None, still_sec=None, section_shots=None, single_every=N
                    caption=None, caption_pos=None, ai_filter=None, ai_level=None, caption_style=None,
                    trans_in=None, trans_change=None, loose_mode=None):
     """GUI에서 바꾼 설정 반영. fps: '29.97' | '30' | '24' | '25' | '59.94' | '60'
-    caption_style: dict(font, size, spacing, dx, dy, color, shadow, texts)"""
+    caption_style: dict(font, size, spacing, dx, dy, color, shadow, sec, texts)"""
     global FADE, STILL, SECTION_SHOTS, SINGLE_EVERY, TIMEBASE, NTSC, FPS, VIDEO_QUADRANT, VIDEO_PAIR
     global VIDEO_EXIT, LETTERBOX, CAPTION, CAPTION_POS, AI_FILTER, AI_UNRELATED
     global CAPTION_FONT, CAPTION_SIZE, CAPTION_SPACING, CAPTION_DX, CAPTION_DY, CAPTION_COLOR, CAPTION_SHADOW
-    global CAPTION_TEXTS, TRANS_IN, TRANS_CHANGE, LOOSE_MODE
+    global CAPTION_TEXTS, CAPTION_SEC, TRANS_IN, TRANS_CHANGE, LOOSE_MODE
     if loose_mode in ("breather", "date"):
         LOOSE_MODE = loose_mode
     if caption_style:
@@ -184,6 +185,7 @@ def apply_settings(fade=None, still_sec=None, section_shots=None, single_every=N
         CAPTION_DX, CAPTION_DY = int(cs.get("dx", CAPTION_DX)), int(cs.get("dy", CAPTION_DY))
         CAPTION_COLOR = cs.get("color", CAPTION_COLOR) or "#ffffff"
         CAPTION_SHADOW = bool(cs.get("shadow", CAPTION_SHADOW))
+        CAPTION_SEC = float(cs.get("sec", CAPTION_SEC) or 3.0)
         CAPTION_TEXTS = dict(cs.get("texts", CAPTION_TEXTS) or {})
     if trans_in in TRANSITIONS or trans_in == RANDOM_FX:
         TRANS_IN = trans_in
@@ -2309,6 +2311,7 @@ def timeline(shots, caption=None, month=None):
     clips, t, rows = [], 0, []
     # 제목(세션 자막)이 들어갈 샷: 편집 화면에서 정했으면(caption 표시) 그 샷, 아니면 첫 샷
     explicit = any("caption" in s or "text" in s for s in shots)
+    bars = {}                                # 샷 번호 → 위아래 검은 여백이 있는 샷인지
     corners = corner_texts(shots, month) if CAPTION else [""] * len(shots)
 
     def add_corner(no, st, en, it, bh):      # 월 글자: 제목과 따로 움직일 수 있게 V7 트랙에
@@ -2327,7 +2330,7 @@ def timeline(shots, caption=None, month=None):
         has_cap = bool(CAPTION and txt)
         if s["kind"] in ("single", "single_video"):
             it = s["item"]
-            dur = STILL if s["kind"] == "single" else max(FADE * 2 + 1, min(SINGLE_VIDEO_MAX, it.frames))
+            dur = shot_frames(s)
             if s["kind"] == "single_video" and it.a["h"] > it.a["w"]:
                 # 세로 영상 한장샷: 화면을 억지로 채우지 않고, 흐린 배경 위에 영상 전체가 보이게
                 clips.append(dict(track=1, start=t, end=t + dur, item=it, kind="blurbg", head="black",
@@ -2339,7 +2342,8 @@ def timeline(shots, caption=None, month=None):
                                   tail="black", rect=(0, 0, W, H), motion=s.get("motion"), shot=no))
             cap = txt if has_cap else None
             portrait = it.a.get("h", 0) > it.a.get("w", 0)
-            if LETTERBOX and not portrait:   # 검은 여백: 페이드 없이 그대로 (원래 그 비율인 것처럼). 세로 자료는 여백 없이 꽉 차게
+            bars[no] = bool(LETTERBOX and not portrait)
+            if bars[no]:   # 검은 여백: 페이드 없이 그대로 (원래 그 비율인 것처럼). 세로 자료는 여백 없이 꽉 차게
                 clips.append(dict(track=5, start=t, end=t + dur, item=it, kind="overlay", head="none",
                                   tail="none", rect=(0, 0, W, H), shot=no, caption=None, name="레터박스"))
             if cap:                # 자막은 사진과 같이 페이드
@@ -2366,10 +2370,12 @@ def timeline(shots, caption=None, month=None):
         m, nv = len(photo_slots), len(vids)
         # 등장: 영상1 → 영상2 → 사진 칸들, 모두 FADE 간격으로 순서대로
         # 퇴장: VIDEO_EXIT="first"면 같은 순서(영상 먼저), "last"면 사진 다 나간 뒤 영상1 → 영상2
-        photo_end_last = t + k * STILL + (nv + m - 1) * FADE
+        lens = screen_frames(s)
+        cum = [sum(lens[:j]) for j in range(k + 1)]      # 화면이 바뀌는 때 (칸별 등장 간격 빼고)
+        photo_end_last = t + cum[k] + (nv + m - 1) * FADE
         for i, (v, sid) in enumerate(zip(vids, vslots)):
             st = t + i * FADE
-            en = t + k * STILL + i * FADE if VIDEO_EXIT == "first" else photo_end_last + (i + 1) * FADE
+            en = t + cum[k] + i * FADE if VIDEO_EXIT == "first" else photo_end_last + (i + 1) * FADE
             clips.append(dict(track=track_of[sid], start=st, end=en, item=v, kind="slot_video",
                               head="black", tail="black", rect=rect_of[sid], shot=no))
             rows.append([no, f"{label} 연속x{k}", tc(st), slot_name(sid), v.name,
@@ -2378,18 +2384,8 @@ def timeline(shots, caption=None, month=None):
         n_added = nv
         for p, sid in enumerate(photo_slots):
             base = t + (nv + p) * FADE
-            bounds = [base + j * STILL for j in range(k + 1)]
-            # 칸의 사진 목록(빈 자리는 앞 사진을 늘려서 채움)
-            runs = []
-            for j, it in enumerate(cells.get(sid, [])[:k]):
-                if it is None:
-                    if runs:
-                        runs[-1][2] = j + 1
-                    continue
-                runs.append([it, j, j + 1])
-            if runs:
-                runs[0][1] = 0
-                runs[-1][2] = k
+            bounds = [base + x for x in slot_bounds(s, sid)]
+            runs = slot_runs(cells.get(sid, []), k)
             for r, (it, j0, j1) in enumerate(runs):
                 st, en = bounds[j0], bounds[j1]
                 clips.append(dict(track=track_of[sid], start=st, end=en, item=it, kind="slot",
@@ -2406,6 +2402,7 @@ def timeline(shots, caption=None, month=None):
                               tail="black", rect=(0, 0, W, H), shot=no, caption=txt, name=f"자막_{txt}", bh=0))
         s["start"], s["end"] = t, sec_end
         t = sec_end
+    fit_captions(clips, t, shots, bars)
     rows.sort(key=lambda r: (r[0], r[2]))
     sfx = {no: dict(sh.get("fx") or {}) for no, sh in enumerate(shots, 1)}
     for c in clips:
@@ -2414,14 +2411,192 @@ def timeline(shots, caption=None, month=None):
     return clips, t, rows
 
 
+def fit_captions(clips, total, shots, bars):
+    """자막·월 글자를 정한 길이로 맞춤. 샷이 자막보다 짧으면 다음 샷 위까지 이어지고,
+    같은 자리에 다음 글자가 나오거나 영상이 끝나면 거기서 끝남."""
+    for tr in (6, 7):
+        caps = sorted((c for c in clips if c["track"] == tr), key=lambda c: c["start"])
+        for c, nxt in zip(caps, caps[1:] + [None]):
+            c["end"] = min(c["start"] + caption_frames(shots[c["shot"] - 1]), nxt["start"] if nxt else total)
+            if c.get("bh") is None and any(s["start"] < c["end"] and s["end"] > c["start"] and not bars.get(no)
+                                           for no, s in enumerate(shots, 1)):
+                c["edge"] = True           # 검은 여백이 없는 샷까지 이어지면 사진 위에서도 읽히게 테두리
+
+
+# ---- 길이 (편집 화면에서 정한 값은 초로 저장: sec=한장샷, secs=연속샷 화면별, shift=칸별 바뀌는 때, text_sec=자막)
+def min_frames():
+    """샷·화면·자막의 최소 길이: 나타나고 사라질 시간은 있어야 함."""
+    return FADE * 2 + 1
+
+
+def sec_frames(sec):
+    return max(min_frames(), int(round(float(sec) * TIMEBASE)))
+
+
+def caption_frames(s):
+    return sec_frames(s.get("text_sec") or CAPTION_SEC)
+
+
+def screen_frames(s):
+    """연속샷의 화면별 길이(프레임) k개. 따로 정하지 않은 화면은 '사진 지속' 설정."""
+    secs = list(s.get("secs") or [])[:s["k"]]
+    secs += [None] * (s["k"] - len(secs))
+    return [sec_frames(x) if x else STILL for x in secs]
+
+
+def slot_bounds(s, sid):
+    """연속샷 한 칸에서 사진이 바뀌는 때 k+1개 (칸 시작 기준 프레임). 칸별로 앞뒤로 민 값(shift, 초)을 더함."""
+    lens = screen_frames(s)
+    k = s["k"]
+    out = [sum(lens[:j]) for j in range(k + 1)]
+    shift = list((s.get("shift") or {}).get(sid) or [])
+    if any(shift):
+        lo = min([min_frames()] + lens)
+        for j in range(1, k):
+            want = out[j] + int(round((shift[j - 1] if j <= len(shift) else 0) * TIMEBASE))
+            out[j] = max(out[j - 1] + lo, min(want, out[k] - (k - j) * lo))
+    return out
+
+
+def slot_runs(items, k):
+    """한 칸의 사진 목록 [[사진, 시작 화면, 끝 화면]] (빈 자리는 앞 사진을 늘려서 채움)."""
+    runs = []
+    for j, it in enumerate(items[:k]):
+        if it is None:
+            if runs:
+                runs[-1][2] = j + 1
+            continue
+        runs.append([it, j, j + 1])
+    if runs:
+        runs[0][1] = 0
+        runs[-1][2] = k
+    return runs
+
+
+def grid_extra(s):
+    """연속샷 길이에서 화면 길이 합을 뺀 나머지 (칸별 등장·퇴장 간격)."""
+    return (s["n"] - 1) * FADE + (len(s["vslots"]) * FADE if VIDEO_EXIT == "last" else 0)
+
+
 def shot_frames(s):
-    """샷 길이(프레임) — 편집 화면 타임라인용."""
+    """샷 길이(프레임)."""
     if s["kind"] == "single":
-        return STILL
+        return sec_frames(s["sec"]) if s.get("sec") else STILL
     if s["kind"] == "single_video":
-        return max(FADE * 2 + 1, min(SINGLE_VIDEO_MAX, s["item"].frames))
-    nv = len(s["vslots"])
-    return s["k"] * STILL + (s["n"] - 1) * FADE + (nv * FADE if VIDEO_EXIT == "last" else 0)
+        want = sec_frames(s["sec"]) if s.get("sec") else SINGLE_VIDEO_MAX
+        return max(min_frames(), min(want, s["item"].frames))
+    return sum(screen_frames(s)) + grid_extra(s)
+
+
+def video_room(s):
+    """연속샷 화면 길이 합의 최대치(프레임): 칸의 영상이 먼저 끝나 멈추지 않는 한도. 영상이 없으면 None."""
+    if not s["videos"]:
+        return None
+    return min(v.frames for v in s["videos"]) - video_need(0, s["n"])
+
+
+def shot_video_need(s):
+    """이 연속샷의 영상 칸에 들어가려면 필요한 영상 길이(프레임)."""
+    return sum(screen_frames(s)) + video_need(0, s["n"])
+
+
+MAX_SEC = 120               # 편집 화면에서 정할 수 있는 최대 길이(초)
+
+
+def _secs(frames):
+    return round(frames / TIMEBASE, 4)
+
+
+def set_shot_len(s, sec):
+    """샷 전체 길이(초)를 바꿈. 연속샷은 화면마다 같은 비율로. 정한 대로 못 하면 이유를 돌려줌."""
+    want = int(round(min(MAX_SEC, sec) * TIMEBASE))
+    if s["kind"] == "single":
+        s["sec"] = _secs(max(min_frames(), want))
+        return None if want >= min_frames() else f"가장 짧게는 {min_frames() / TIMEBASE:.1f}초예요."
+    if s["kind"] == "single_video":
+        top = max(min_frames(), s["item"].frames)
+        s["sec"] = _secs(max(min_frames(), min(top, want)))
+        return (f"이 영상은 {top / TIMEBASE:.1f}초까지만 있어요." if want > top else
+                None if want >= min_frames() else f"가장 짧게는 {min_frames() / TIMEBASE:.1f}초예요.")
+    lens, room, why = screen_frames(s), video_room(s), None
+    total = want - grid_extra(s)
+    if room is not None and total > room:
+        total, why = room, f"칸의 영상이 짧아서 {(room + grid_extra(s)) / TIMEBASE:.1f}초까지만 늘릴 수 있어요."
+    low = min_frames() * s["k"]
+    if total < low:
+        total, why = low, f"이 연속샷은 가장 짧게 {(low + grid_extra(s)) / TIMEBASE:.1f}초예요."
+    old = sum(lens)
+    new = [max(min_frames(), int(x * total / old)) for x in lens]
+    while sum(new) != total:                 # 반올림으로 남거나 모자란 프레임은 가장 긴 화면에서 맞춤
+        new[new.index(max(new))] += 1 if sum(new) < total else -1
+    s["secs"] = [_secs(x) for x in new]
+    if s.get("shift"):
+        s["shift"] = {sid: [x * total / old for x in v] for sid, v in s["shift"].items()}
+    return why
+
+
+def set_screen_len(s, j, sec):
+    """연속샷 j번째 화면 길이(초)를 바꿈 (샷 전체 길이도 그만큼 달라짐)."""
+    lens, room, why = screen_frames(s), video_room(s), None
+    want = int(round(min(MAX_SEC, sec) * TIMEBASE))
+    if room is not None and want > room - (sum(lens) - lens[j]):
+        want = room - (sum(lens) - lens[j])
+        why = f"칸의 영상이 짧아서 이 화면은 {max(want, min_frames()) / TIMEBASE:.1f}초까지만 늘릴 수 있어요."
+    if want < min_frames():
+        want, why = min_frames(), why or f"가장 짧게는 {min_frames() / TIMEBASE:.1f}초예요."
+    secs = list(s.get("secs") or [])[:s["k"]]
+    secs += [None] * (s["k"] - len(secs))
+    secs[j] = _secs(want)
+    s["secs"] = secs
+    return why
+
+
+def photo_frames(s, sid, j):
+    """연속샷 칸(sid)의 j번째 화면에 보이는 사진의 길이(프레임)."""
+    b = slot_bounds(s, sid)
+    j0, j1 = next(((a, z) for _, a, z in slot_runs(grid_cells(s)[sid], s["k"]) if a <= j < z), (j, j + 1))
+    return b[j1] - b[j0]
+
+
+def set_photo_len(s, sid, j, sec):
+    """연속샷 안의 사진 한 장 길이(초)만 바꿈. 샷 길이는 그대로고 같은 칸의 이웃 사진이 그만큼 짧아지거나 길어짐."""
+    k, lens = s["k"], screen_frames(s)
+    runs = slot_runs(grid_cells(s)[sid], k)
+    r = next((n for n, (_, a, z) in enumerate(runs) if a <= j < z), None)
+    if r is None:
+        return "빈 칸이에요."
+    if len(runs) == 1:                       # 이 칸에 한 장뿐 → 샷 길이를 바꿈
+        return set_shot_len(s, (int(round(sec * TIMEBASE)) + grid_extra(s)) / TIMEBASE)
+    b = slot_bounds(s, sid)
+    o = r + 1 if r + 1 < len(runs) else r - 1               # 길이를 주고받을 이웃 사진 (다음 사진, 마지막이면 앞 사진)
+    (_, a0, a1), (_, o0, o1) = runs[r], runs[o]
+    both = b[a1] - b[a0] + b[o1] - b[o0]
+    want = int(round(sec * TIMEBASE))
+    low, top = min_frames() * (a1 - a0), both - min_frames() * (o1 - o0)
+    n = max(low, min(top, want))
+    first, second = (a0, a1, o1) if o > r else (o0, o1, a1), n if o > r else both - n
+    x, y, z = first
+    start, end = b[x], b[z]
+    cut = start + second
+    for i in range(x + 1, z):                # 한 사진이 여러 화면에 걸친 경우 그 안은 고르게 나눔
+        b[i] = cut if i == y else round(start + (cut - start) * (i - x) / (y - x)) if i < y else \
+            round(cut + (end - cut) * (i - y) / (z - y))
+    base = [sum(lens[:i]) for i in range(k + 1)]
+    s["shift"] = {**(s.get("shift") or {}), sid: [_secs(b[i] - base[i]) for i in range(1, k)]}
+    if want > top:
+        return f"{'다음' if o > r else '앞'} 사진이 나올 시간이 있어야 해서 {top / TIMEBASE:.1f}초까지예요. 화면이나 샷 길이를 먼저 늘려 주세요."
+    return f"가장 짧게는 {low / TIMEBASE:.1f}초예요." if want < low else None
+
+
+def shot_clips(shots, i, month=None):
+    """i번째 샷이 나오는 동안의 클립들 (샷 시작을 0으로). 앞 샷에서 이어지는 자막도 들어감. (클립들, 길이)."""
+    shots = [dict(s) for s in shots]
+    clips, _, _ = timeline(shots, month=month)
+    st, en = shots[i]["start"], shots[i]["end"]
+    out = [c for c in clips if c["shot"] == i + 1 or (c["track"] in (6, 7) and c["start"] < en and c["end"] > st)]
+    for c in out:
+        c["start"], c["end"] = c["start"] - st, c["end"] - st
+    return out, en - st
 
 
 def prepare_preview(clips, scale=0.5):
@@ -2438,7 +2613,7 @@ def prepare_preview(clips, scale=0.5):
             x, y, w, h = c["rect"]
             c["preview_crop"] = smart_crop(small(it.path), max(2, int(w * scale)), max(2, int(h * scale)), it.a.get("faces"))
         elif c["kind"] == "overlay":
-            c["preview_overlay"] = make_overlay(c["caption"], c.get("bh"), c.get("corner"))
+            c["preview_overlay"] = make_overlay(c["caption"], c.get("bh"), c.get("corner"), c.get("edge"))
         elif c["kind"] == "single":
             im = small(it.path)
             sw, sh = int(W * scale * SINGLE_RENDER), int(H * scale * SINGLE_RENDER)
@@ -2526,6 +2701,9 @@ def merge_shots(shots):
                time=shots[0].get("time") or (photos + fit)[0].time, group=max(set(gs), key=gs.count) if gs else None,
                fx={a: b for a, b in fx.items() if b},
                text=next((s["text"] for s in shots if (s.get("text") or "").strip()), ""))
+    sec = next((s.get("text_sec") for s in shots if (s.get("text") or "").strip()), None)
+    if sec:
+        out["text_sec"] = sec
     corner = next((s["text2"] for s in shots if s.get("text2")), None)
     if corner is None and any(s.get("text2") is not None for s in shots):
         corner = ""                          # 월 글자를 일부러 지운 샷이면 지운 그대로
@@ -2618,11 +2796,11 @@ def prepare_assets(clips, outdir):
             c["preview_crop"] = crop
             c["asset_wh"] = (W, H)
         elif c["kind"] == "overlay":
-            key = (c["caption"] or "", c.get("bh"), bool(c.get("corner")))
+            key = (c["caption"] or "", c.get("bh"), bool(c.get("corner")), bool(c.get("edge")))
             if key not in overlays:
-                img = make_overlay(c["caption"], c.get("bh"), c.get("corner"))
+                img = make_overlay(c["caption"], c.get("bh"), c.get("corner"), c.get("edge"))
                 safe = "".join(ch if ch.isalnum() or ch in " _-·" else "_" for ch in key[0])[:40]
-                f = rd / (f"{'월' if key[2] else '자막'}_{safe}{'_세로' if key[1] == 0 else ''}.png" if key[0] else "레터박스.png")
+                f = rd / (f"{'월' if key[2] else '자막'}_{safe}{'_세로' if key[1] == 0 else ''}{'_테두리' if key[3] else ''}.png" if key[0] else "레터박스.png")
                 img.save(f)
                 overlays[key] = (f, img)
             c["asset"], c["preview_overlay"] = overlays[key]
@@ -2663,7 +2841,7 @@ def letterbox_h():
     return max(0, int(round((H - W / LETTERBOX) / 2)))
 
 
-def make_overlay(caption, bh=None, corner=False):
+def make_overlay(caption, bh=None, corner=False, edge=False):
     """단독샷 위에 얹는 전체화면 투명 PNG: caption이 없으면 위아래 검은 여백, 있으면 자막 글자만."""
     img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
@@ -2672,7 +2850,7 @@ def make_overlay(caption, bh=None, corner=False):
         d.rectangle([0, 0, W, bh - 1], fill=(0, 0, 0, 255))
         d.rectangle([0, H - bh, W, H], fill=(0, 0, 0, 255))
     if caption:
-        draw_caption(img, caption, bh, corner=corner)
+        draw_caption(img, caption, bh, corner=corner, edge=edge)
     return img
 
 
@@ -2764,12 +2942,12 @@ def caption_box(text, bh=None, scale=1.0, corner=False):
     return x + dx * scale, y + CAPTION_DY * scale, tw, th, f, y0, ws, sp
 
 
-def draw_caption(img, text, bh=None, scale=1.0, corner=False):
+def draw_caption(img, text, bh=None, scale=1.0, corner=False, edge=False):
     """img(RGBA 또는 RGB)에 자막을 그림. 자간·크기·위치·색·그림자 설정 반영."""
     d = ImageDraw.Draw(img)
     x, y, tw, th, f, y0, ws, sp = caption_box(text, bh, scale, corner)
     bhs = (letterbox_h() if bh is None else bh) * scale
-    stroke = max(1, int(round(3 * scale))) if not (bhs >= th + 20 * scale) else 0   # 사진 위에 올라가면 테두리
+    stroke = max(1, int(round(3 * scale))) if edge or not (bhs >= th + 20 * scale) else 0   # 사진 위에 올라가면 테두리
     rgb = _hex_rgb(CAPTION_COLOR)
     fill = rgb + (255,) if img.mode == "RGBA" else rgb
     black = (0, 0, 0, 255) if img.mode == "RGBA" else (0, 0, 0)
@@ -2998,7 +3176,7 @@ class Previewer:
                 self.cache[key] = np.asarray(c["preview_crop"].resize((w, h), Image.BILINEAR), np.float32)
             return self.cache[key]
         if c["kind"] == "overlay":
-            okey = ("ov", c["caption"], c.get("bh"), bool(c.get("corner")))
+            okey = ("ov", c["caption"], c.get("bh"), bool(c.get("corner")), bool(c.get("edge")))
             if okey not in self.cache:
                 self.cache[okey] = np.asarray(c["preview_overlay"].resize((w, h), Image.BILINEAR), np.float32)
             return self.cache[okey]
@@ -3141,8 +3319,9 @@ def write_storyboard(shots, clips, path):
                            + (" 환기" if s.get("breather") else "")))
             continue
         lab = "가로4장" if s["orient"] == "H" else "세로3장"
+        lens = screen_frames(s)
         for j in range(s["k"]):
-            t = s["start"] + (s["n"] + 1) * FADE + j * STILL
+            t = s["start"] + (s["n"] - 1) * FADE + sum(lens[:j]) + min(2 * FADE, lens[j] // 2)
             nv = len(s["videos"])
             frames.append((t, f"#{no} {lab} {j + 1}/{s['k']}" + (f" +영상{nv}" if nv else "")))
     tw, th, cols, lh = 320, 180, 6, 26
@@ -3249,6 +3428,14 @@ def save_plan(folder, shots, unused, edited=False):
             d["text"] = s.get("text") or ""
         if s.get("text2") is not None:
             d["text2"] = s["text2"]
+        for key in ("sec", "text_sec"):
+            if s.get(key):
+                d[key] = s[key]
+        if any(s.get("secs") or []):
+            d["secs"] = list(s["secs"])
+        shift = {str(sid): list(v) for sid, v in (s.get("shift") or {}).items() if any(v)}
+        if shift:
+            d["shift"] = shift
         out.append(d)
     data = dict(version=1, edited=bool(edited), shots=out, unused=[_rel(folder, x) for x in unused])
     (folder / PLAN_FILE).write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -3305,6 +3492,10 @@ def load_plan(folder):
             shots[-1]["text"] = d["text"] or ""
         if d.get("text2") is not None and len(shots) > n_before:
             shots[-1]["text2"] = d["text2"]
+        if len(shots) > n_before:
+            shots[-1].update({key: d[key] for key in ("sec", "text_sec", "secs") if d.get(key)})
+            if d.get("shift"):
+                shots[-1]["shift"] = {int(sid): v for sid, v in d["shift"].items()}
     unused = [idx[r] for r in data.get("unused", []) if r in idx and r not in used]
     used |= {_rel(folder, x) for x in unused}
     unused += sorted((it for r, it in idx.items() if r not in used), key=lambda it: it.time)
