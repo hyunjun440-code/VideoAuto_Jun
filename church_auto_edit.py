@@ -2466,6 +2466,75 @@ def grid_cells(s):
     return out
 
 
+MERGE_MAX = 6               # 손으로 합칠 때 연속샷 하나에 들어가는 최대 화면 수 (자동 구성은 SECTION_SHOTS)
+
+
+def shot_items(s):
+    """샷에 든 자료를 화면에 나오는 순서대로 (사진들, 영상들)."""
+    if s["kind"] != "grid":
+        return ([], [s["item"]]) if s["item"].is_video else ([s["item"]], [])
+    cells = grid_cells(s)
+    order = [sid for sid, _ in slot_rects(s["orient"]) if sid in cells]
+    return [cells[sid][j] for j in range(s["k"]) for sid in order if j < len(cells[sid]) and cells[sid][j] is not None], list(s["videos"])
+
+
+def shot_orient(s):
+    """합칠 때의 방향: 가로 'H' / 세로 'V'."""
+    if s["kind"] == "grid":
+        return s["orient"]
+    it = s["item"]
+    return ("H" if it.a["w"] >= it.a["h"] else "V") if it.is_video else ("V" if it.cat == "V" else "H")
+
+
+def merge_shots(shots):
+    """여러 샷(한장샷·연속샷)을 연속샷 하나로. 돌려주는 값: (연속샷, 칸에 못 들어간 영상들, 사진이 없어 검게 나올 칸 수).
+    가로·세로가 섞였거나 너무 많으면 ValueError(화면에 보여 줄 이유)."""
+    if len(shots) < 2:
+        raise ValueError("합칠 샷을 2개 이상 골라 주세요.")
+    orients = {shot_orient(s) for s in shots}
+    if len(orients) > 1:
+        raise ValueError("가로와 세로는 한 연속샷으로 합칠 수 없어요. 같은 방향끼리 골라 주세요.")
+    orient = orients.pop()
+    n = 4 if orient == "H" else 3
+    photos, videos = [], []
+    for s in shots:
+        ps, vs = shot_items(s)
+        photos += ps
+        videos += vs
+    # 영상은 연속샷이 끝날 때까지 칸을 지켜야 하므로, 길이가 되는 영상만 칸에 넣음 (되도록 많이)
+    for nv in range(min(len(videos), 2 if orient == "H" and VIDEO_PAIR else 1), -1, -1):
+        per = n - nv
+        k = max(1, math.ceil(len(photos) / per))
+        fit = [v for v in videos if v.frames >= video_need(k, n)][:nv]
+        if len(fit) == nv:
+            break
+    if not photos and not fit:
+        raise ValueError("영상이 너무 짧아서 연속샷 칸에 넣을 수 없어요.")
+    if k > MERGE_MAX:
+        raise ValueError(f"너무 많아요. 연속샷 하나에는 화면 {MERGE_MAX}개(사진 {MERGE_MAX * per}장)까지 들어가요.")
+    if nv == 2:
+        vslots = next((list(s["vslots"]) for s in shots if s["kind"] == "grid" and len(s["vslots"]) == 2), list(VIDEO_PAIRS[0]))
+    elif nv == 1:
+        vslots = [VIDEO_QUADRANT if orient == "H" else VIDEO_COLUMN]
+    else:
+        vslots = []
+    first, last = shots[0].get("fx") or {}, shots[-1].get("fx") or {}
+    fx = {"in": first.get("in"), "out": last.get("out"),
+          "change": next((x for x in ((s.get("fx") or {}).get("change") for s in shots) if x), None)}
+    gs = [x.group for x in photos if x.group is not None]
+    out = dict(kind="grid", orient=orient, n=n, k=k, videos=fit, vslots=vslots, photos=photos,
+               time=shots[0].get("time") or (photos + fit)[0].time, group=max(set(gs), key=gs.count) if gs else None,
+               fx={a: b for a, b in fx.items() if b},
+               text=next((s["text"] for s in shots if (s.get("text") or "").strip()), ""))
+    corner = next((s["text2"] for s in shots if s.get("text2")), None)
+    if corner is None and any(s.get("text2") is not None for s in shots):
+        corner = ""                          # 월 글자를 일부러 지운 샷이면 지운 그대로
+    if corner is not None:
+        out["text2"] = corner
+    out["cells"] = grid_cells(out)
+    return out, [v for v in videos if v not in fit], max(0, per - len(photos))   # 마지막 화면의 빈 자리는 앞 사진이 이어짐
+
+
 def tc(f):
     fr = int(f) % TIMEBASE
     s = int(f) // TIMEBASE
