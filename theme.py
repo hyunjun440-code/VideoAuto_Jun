@@ -140,6 +140,11 @@ def fit_scale(win, base_w, base_h, lo=1.0, hi=2.0):
 _CUR_SCALE = [1.0]
 
 
+def current_scale():
+    """지금 화면 요소에 적용된 배율 (윈도우 배율 제외)."""
+    return _CUR_SCALE[0]
+
+
 def apply_scale(k):
     """화면 요소(버튼·글자·카드) 배율 바꾸기. 같은 값이면 아무것도 안 함. 바뀌었으면 True."""
     if not k or abs(_CUR_SCALE[0] - k) < 0.01:
