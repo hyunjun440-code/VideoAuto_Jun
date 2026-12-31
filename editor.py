@@ -7,6 +7,7 @@
 - 샷 블록 오른쪽 끝을 끌면 샷 길이, 아래 노란 줄 끝을 끌면 자막 길이가 바뀜 (숫자로도 바꿀 수 있음)
 - 위 왼쪽(샷 편집): 칸의 사진을 끌어서 다른 칸·자료함·타임라인에 놓기, 시작/끝/바뀔 때 효과, ▶ 미리보기
 - 위 오른쪽(자료함): 안 쓴 사진·영상. 칸에 놓으면 바뀌고, 타임라인에 놓으면 새 한장샷
+- 맨 위 [묶기]·[나누기]·[지우기]: 행사 여러 개를 하나로, 하나를 여러 개로, 필요 없는 행사는 빼기 (events.py)
 - 바꾼 구성은 각 폴더의 _구성.json에 저장되고 [이 구성으로 영상 만들기]가 그대로 사용
 """
 import io, subprocess, sys, threading, time
@@ -17,7 +18,9 @@ import customtkinter as ctk
 from PIL import Image, ImageOps, ImageDraw, ImageTk
 
 import church_auto_edit as core
+import events
 import theme as T
+from event_dialogs import MergeDialog, SplitDialog, TrashDialog
 from fx_picker import fx_button
 
 SEL = "#FF8A00"
@@ -173,11 +176,20 @@ class EditorWindow(ctk.CTkToplevel):
         cb = ctk.CTkFrame(self, fg_color="transparent")
         cb.pack(fill="x", padx=20, pady=(0, 4))
         ctk.CTkLabel(cb, text="카테고리", font=T.font(13, True), text_color=T.SUB).pack(side="left", padx=(0, 8))
-        self.cat_move = ctk.CTkFrame(cb, fg_color="transparent")
-        self.cat_move.pack(side="right")
-        ctk.CTkLabel(self.cat_move, text="고른 카테고리 순서", font=T.font(12), text_color=T.SUB).pack(side="left", padx=6)
+        tools = ctk.CTkFrame(cb, fg_color="transparent")
+        tools.pack(side="right")
+        ctk.CTkLabel(tools, text="고른 행사", font=T.font(12), text_color=T.SUB).pack(side="left", padx=6)
+        self.cat_move = ctk.CTkFrame(tools, fg_color="transparent")
+        self.cat_move.pack(side="left")
         T.ghost(self.cat_move, "◀", lambda: self.move_folder(-1), width=34, height=30).pack(side="left", padx=2)
         T.ghost(self.cat_move, "▶", lambda: self.move_folder(1), width=34, height=30).pack(side="left", padx=2)
+        self.b_ev_merge = T.ghost(tools, "묶기", self.merge_events, width=52, height=30)
+        self.b_ev_merge.pack(side="left", padx=(8, 2))
+        T.ghost(tools, "나누기", self.split_event, width=60, height=30).pack(side="left", padx=2)
+        self.b_ev_del = ctk.CTkButton(tools, text="지우기", command=self.delete_event, font=T.font(13), width=60, height=30,
+                                      corner_radius=10, fg_color="#FDECEC", hover_color="#F9D7D7", text_color=T.RED)
+        self.b_ev_del.pack(side="left", padx=2)
+        self.b_trash = T.ghost(tools, "", self.open_trash, width=90, height=30)     # 지운 행사가 있을 때만 보임
         self.catbar = ctk.CTkFrame(cb, fg_color="transparent")
         self.catbar.pack(side="left", fill="x", expand=True)
         self.catrow = cb
@@ -356,13 +368,15 @@ class EditorWindow(ctk.CTkToplevel):
             return
         if isinstance(self.history[-1], dict):      # '모든 자막에 적용' 되돌리기
             h = self.history.pop()
+            if "txn" in h:                          # 행사 묶기·나누기·지우기·되살리기 되돌리기
+                return self._undo_event(h)
             self._set_caption_default(h["sec"])
             for f, secs in h["secs"].items():
-                for s, x in zip(self.data[f]["shots"], secs):
+                for s, x in zip(self.load(f)["shots"], secs):
                     s["text_sec"] = x
             return self.refresh()
         f, shots, unused, cs = self.history.pop()
-        self.data[f].update(shots=shots, unused=unused, dirty=True)
+        self.load(f).update(shots=shots, unused=unused, dirty=True)
         self.v_folder.set(f.name)
         self.cur_shot, self.sel, self.multi = cs, None, set()
         self._draw_cats()
@@ -443,7 +457,18 @@ class EditorWindow(ctk.CTkToplevel):
             self.evrow.pack(fill="x", padx=20, pady=(0, 4), after=self.catrow)
         else:
             self.evrow.pack_forget()
-        if len(self.folders) < 2:
+        n = len(events.deleted(self.root_dir))
+        if n:
+            self.b_trash.configure(text=f"지운 행사 {n}")
+            self.b_trash.pack(side="left", padx=(8, 0))
+        else:
+            self.b_trash.pack_forget()
+        many = len(self.folders) > 1
+        for b in (self.b_ev_merge, self.b_ev_del):
+            b.configure(state="normal" if many else "disabled")
+        if many:
+            self.cat_move.pack(side="left", before=self.b_ev_merge)
+        else:
             self.cat_move.pack_forget()
 
     def _cat_at(self, x_root, y_root):
@@ -559,6 +584,116 @@ class EditorWindow(ctk.CTkToplevel):
         self._draw_cats()
         self.warn(f"'{name}'을(를) {pos + 1}번째로 옮겼어요. 전체 영상도 이 순서로 이어져요.", ok=True)
         self.after(3000, lambda: self.warn(""))
+
+    # ================= 행사 묶기 · 나누기 · 지우기 =================
+    def _event_op(self, touched, fn, select, done):
+        """행사 폴더를 바꾸는 작업 하나. touched = 파일이 옮겨질 폴더들, fn() → (Txn, 새 폴더 순서, 덧붙일 말).
+        먼저 그 폴더들의 고친 구성을 저장하고, 실패하면 아무것도 안 바뀜."""
+        self._flush()
+        if self.playing:
+            self.stop()
+        self.play_token += 1
+        old, cur = list(self.folders), self.v_folder.get()
+        try:
+            for f in touched:
+                if f in self.data and self.data[f]["dirty"]:
+                    self._save_folder(f, self.data[f])
+            txn, folders, note = fn()
+        except (events.EventError, OSError) as ex:
+            self.warn(str(ex))
+            return False
+        for f in touched:
+            self.data.pop(f, None)
+        self.history.append(dict(txn=txn, folders=old, cur=cur, paths=set(touched) | set(folders) - set(old)))
+        self.history = self.history[-60:]
+        self._show_folders(folders, select(folders))
+        self.warn(" ".join(x for x in (done, note, "[되돌리기]로 취소할 수 있어요.") if x), ok=True)
+        return True
+
+    def _show_folders(self, folders, name):
+        """행사 목록이 바뀐 뒤 화면 새로 그리기."""
+        self.folders = list(folders)
+        core.save_order(self.root_dir, [f.name for f in self.folders])
+        self.thumbs, self.frame_cache = Thumbs(), {}      # 같은 경로에 다른 사진이 올 수 있음
+        self.v_folder.set(name)
+        self.cur_shot, self.sel, self.multi = 0, None, set()
+        self._draw_cats()
+        self.refresh()
+
+    def _undo_event(self, h):
+        if self.playing:
+            self.stop()
+        self.play_token += 1
+        try:
+            h["txn"].undo()
+        except OSError as ex:
+            self.history.append(h)                  # 막힌 데서부터 다시 할 수 있게
+            return self.warn(f"파일이 열려 있어 되돌리지 못했어요. 잠시 뒤 다시 눌러 주세요. ({ex.__class__.__name__})")
+        for f in h["paths"]:                        # 파일이 옮겨진 폴더는 저장된 구성을 다시 읽음
+            self.data.pop(f, None)
+        self._show_folders(h["folders"], h["cur"])
+        self.warn("되돌렸어요.", ok=True)
+
+    def _replanned(self, names):
+        if not names:
+            return ""
+        t = ", ".join(f"'{events.event_name(n)}'" for n in names[:3]) + (" 등" if len(names) > 3 else "")
+        return f"{t}은(는) 한 샷에 사진이 섞여 있어서 샷을 새로 구성했어요."
+
+    def merge_events(self):
+        f, _ = self.cur()
+        if f is not None and len(self.folders) > 1:
+            MergeDialog(self, self.folders, f, self._merge_events)
+
+    def _merge_events(self, picked, name):
+        """picked(화면 순서대로)를 첫 행사 자리에 하나로."""
+        def fn():
+            txn, new, re_ = events.merge(self.root_dir, picked, name)
+            rest = [f for f in self.folders if f not in picked]
+            at = self.folders.index(picked[0])       # 앞에 있는 행사는 모두 남는 행사
+            fn.new = new.name
+            return txn, rest[:at] + [new] + rest[at:], self._replanned(re_)
+        return self._event_op(picked, fn, lambda fs: fn.new,
+                              f"행사 {len(picked)}개를 '{events.clean_name(name)}' 하나로 묶었어요.")
+
+    def split_event(self):
+        f, d = self.cur()
+        if f is None:
+            return
+        opts = events.split_options(self.root_dir, f)
+        if not opts:
+            return self.warn("이 행사는 사진이 모두 같은 폴더, 같은 날짜에서 와서 나눌 기준이 없어요.")
+        SplitDialog(self, f, opts, self._split_event)
+
+    def _split_event(self, f, parts):
+        def fn():
+            txn, new, re_ = events.split(self.root_dir, f, parts)
+            at = self.folders.index(f)
+            fn.first = new[0].name
+            return txn, self.folders[:at] + new + self.folders[at + 1:], self._replanned(re_)
+        return self._event_op([f], fn, lambda fs: fn.first, f"'{events.event_name(f.name)}'을(를) 나눴어요.")
+
+    def delete_event(self):
+        """고른 행사를 영상에서 뺌 (사진은 _지운행사에 남음)."""
+        f, _ = self.cur()
+        if f is None or len(self.folders) < 2:
+            return
+        i = self.folders.index(f)
+        rest = self.folders[:i] + self.folders[i + 1:]
+        g = core.split_cat(f.name)[0]               # 다음에 보일 행사: 같은 달의 다음 → 앞 → 아무거나
+        near = [x for x in rest[i:] + rest[:i][::-1] if g and core.split_cat(x.name)[0] == g]
+        nxt = (near or [rest[min(i, len(rest) - 1)]])[0].name
+        self._event_op([f], lambda: (events.delete(self.root_dir, f, [x.name for x in self.folders]), rest, ""),
+                       lambda fs: nxt, f"'{events.event_name(f.name)}' 행사를 영상에서 뺐어요. [지운 행사]에서 되살릴 수 있어요.")
+
+    def open_trash(self):
+        TrashDialog(self, self.root_dir, self._restore_event)
+
+    def _restore_event(self, kept, name):
+        def fn():
+            txn, new, order = events.restore(self.root_dir, kept, [f.name for f in self.folders])
+            return txn, [self.root_dir / n for n in order], ""
+        return self._event_op([], fn, lambda fs: name, f"'{events.event_name(name)}' 행사를 되살렸어요.")
 
     # 자리(pos): ("cell", 샷, 칸, j) | ("video", 샷, i) | ("single", 샷) | ("tray", i) | ("tray_end",)
     def get(self, pos):
@@ -1743,19 +1878,22 @@ class EditorWindow(ctk.CTkToplevel):
         self.after(max(5, int(1000 / core.FPS) - 12), lambda: self._animate(frames, t0, token, i))
 
     # ================= 저장·만들기 =================
+    def _save_folder(self, f, d):
+        shots = []
+        for s in d["shots"]:
+            if s["kind"] == "grid":
+                if not (s["videos"] or any(x for v in s["cells"].values() for x in v)):
+                    continue
+                s["photos"] = [x for v in s["cells"].values() for x in v if x is not None]
+            shots.append(s)
+        d["shots"] = shots
+        core.save_plan(f, shots, d["unused"], edited=True)
+        d["dirty"] = False
+
     def save_all(self, quiet=False):
         self._flush()
         for f, d in self.data.items():
-            shots = []
-            for s in d["shots"]:
-                if s["kind"] == "grid":
-                    if not (s["videos"] or any(x for v in s["cells"].values() for x in v)):
-                        continue
-                    s["photos"] = [x for v in s["cells"].values() for x in v if x is not None]
-                shots.append(s)
-            d["shots"] = shots
-            core.save_plan(f, shots, d["unused"], edited=True)
-            d["dirty"] = False
+            self._save_folder(f, d)
         try:                                # 제목 글자는 앱 설정에도 저장
             self.master.save_cfg()
         except Exception:

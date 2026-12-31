@@ -548,6 +548,27 @@ def looks_monthly(src):
         return False
 
 
+ORIGIN_FILE = "_원본기록.json"     # 파일마다 받은 자료의 어느 폴더에서 왔는지 (행사 나누기에 씀)
+
+
+def load_origins(root):
+    """{결과 폴더 이름: {파일 이름: 받은 자료 경로}}. 예전 결과 폴더는 _정리기록.csv에서 읽음."""
+    root, out = Path(root), {}
+    try:
+        with open(root / "_정리기록.csv", newline="", encoding="utf-8-sig") as f:
+            for row in list(csv.reader(f))[1:]:
+                if len(row) >= 4:
+                    out.setdefault(row[1], {})[row[3]] = row[0]
+    except Exception:
+        pass
+    try:
+        for cat, names in json.loads((root / ORIGIN_FILE).read_text(encoding="utf-8")).items():
+            out.setdefault(cat, {}).update(names)
+    except Exception:
+        pass
+    return out
+
+
 def cmd_organize(src, out, by="date", label_fmt="{n}일차"):
     """label_fmt: {n}=일차 번호, {m}=월, {d}=일, {date}=YYYY-MM-DD"""
     src, out = Path(src), Path(out)
@@ -608,6 +629,10 @@ def cmd_organize(src, out, by="date", label_fmt="{n}일차"):
         dest = unique_dest(dest_dir, p.name)
         shutil.copy2(p, dest)
         log_rows.append([str(p), cat, d, dest.name])
+    origins = load_origins(out)
+    for orig, cat, _, name in log_rows:
+        origins.setdefault(cat, {})[name] = orig
+    (out / ORIGIN_FILE).write_text(json.dumps(origins, ensure_ascii=False), encoding="utf-8")
     with open(out / "_정리기록.csv", "w", newline="", encoding="utf-8-sig") as f:
         csv.writer(f).writerows([["원본", "카테고리", "날짜", "파일명"]] + log_rows)
     cats = sorted({r[1] for r in rows}, key=natural_key)
